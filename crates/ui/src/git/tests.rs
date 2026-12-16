@@ -12,10 +12,18 @@ fn repo(tag: &str) -> Option<PathBuf> {
         &["config", "user.email", "t@example.com"],
         &["config", "user.name", "t"],
         &["config", "commit.gpgsign", "false"],
+        // Windows runners convert line endings; the tests compare exact text.
+        &["config", "core.autocrlf", "false"],
     ] {
         run(&d, args).ok()?;
     }
-    d.canonicalize().ok()
+    let d = d.canonicalize().ok()?;
+    // Windows gives `\\?\C:\...`, while git reports `C:/...`: compare like with like.
+    let text = d.to_string_lossy();
+    Some(match text.strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => d,
+    })
 }
 
 /// A bare repository standing in for the remote, and a clone of it with one commit.
@@ -824,4 +832,39 @@ fn a_single_hunk_can_be_staged_and_unstaged() {
         .is_empty());
     assert!(apply_to_index(&d, "not a patch", false).is_err());
     cleanup(&[&d]);
+}
+
+#[core::prelude::v1::test]
+fn viewer_patch_turns_new_files_and_commits_into_patches() {
+    let new = viewer_patch("New file src/a.rs\n+one\n+two\n", "src/a.rs");
+    assert!(new.starts_with("diff --git a/src/a.rs b/src/a.rs\nnew file mode"));
+    assert!(new.contains("@@ -0,0 +1,2 @@\n+one\n+two\n"));
+    let commit = "commit abc\nAuthor: t\n\n    msg\n\ndiff --git a/x b/x\n--- a/x\n";
+    assert!(viewer_patch(commit, "").starts_with("diff --git a/x b/x"));
+    let plain = "diff --git a/x b/x\n--- a/x\n";
+    assert_eq!(viewer_patch(plain, "x"), plain);
+    assert_eq!(viewer_patch("", "x"), "");
+}
+
+#[core::prelude::v1::test]
+fn suggested_messages_are_short_and_name_the_files() {
+    let c = |rel: &str, index, worktree| Change {
+        rel: rel.into(),
+        index,
+        worktree,
+    };
+    assert_eq!(
+        suggest_message(&[c("src/scm.rs", 'M', ' ')]),
+        "Update scm.rs"
+    );
+    assert_eq!(
+        suggest_message(&[c("a.md", '?', '?'), c("docs/", '?', '?')]),
+        "Add a.md and docs"
+    );
+    assert_eq!(suggest_message(&[c("old.txt", 'D', ' ')]), "Remove old.txt");
+    let many: Vec<Change> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|n| c(n, 'M', ' '))
+        .collect();
+    assert_eq!(suggest_message(&many), "Update a, b and 3 other files");
 }

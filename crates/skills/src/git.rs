@@ -197,7 +197,12 @@ mod tests {
         fs::write(d.join("a/b/c/d/e/SKILL.md"), skill_md("too-deep")).unwrap();
         let found: Vec<_> = find_skill_folders(&d)
             .iter()
-            .map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
+            .map(|p| {
+                p.strip_prefix(&d)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect();
         assert_eq!(found, ["skills/a", "skills/b"]);
         let _ = fs::remove_dir_all(&d);

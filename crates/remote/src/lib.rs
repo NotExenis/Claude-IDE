@@ -534,7 +534,8 @@ Host *.internal !bad\n  User y\n";
             0o700
         );
         // A short data dir is used as is.
-        let short = std::env::temp_dir().join("cide-cd");
+        // Short on every platform (macOS temp folders are long).
+        let short = PathBuf::from("/tmp/cide-cd");
         assert_eq!(control_dir(&short), short.join("ssh-control"));
         let _ = std::fs::remove_dir_all(&short);
     }

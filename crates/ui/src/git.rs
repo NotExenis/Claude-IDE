@@ -1091,6 +1091,60 @@ pub fn split_diff(diff: &str) -> (String, Vec<DiffHunk>) {
     (header, hunks)
 }
 
+/// The text of a diff as the viewer wants it: a real patch. An untracked file is shown as
+/// all additions, and anything before the first `diff --git` line (a commit's author and
+/// message, from `git show`) is dropped.
+pub fn viewer_patch(text: &str, rel: &str) -> String {
+    if let Some(body) = text.strip_prefix("New file ") {
+        let lines: Vec<&str> = body.lines().skip(1).collect();
+        let name = rel.trim_end_matches('/');
+        let mut p = format!(
+            "diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n"
+        );
+        if !lines.is_empty() {
+            p.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+            for l in lines {
+                p.push_str(l);
+                p.push('\n');
+            }
+        }
+        return p;
+    }
+    match text.find("diff --git ") {
+        Some(0) | None => text.to_string(),
+        Some(i) if text[..i].ends_with('\n') => text[i..].to_string(),
+        Some(_) => text.to_string(),
+    }
+}
+
+/// A short commit message made on this machine from what is being committed, for when
+/// none was typed (nothing is sent anywhere): `Update a.rs and b.rs`, `Add notes.md`.
+pub fn suggest_message(changes: &[Change]) -> String {
+    let added = |c: &Change| c.index == 'A' || c.worktree == '?';
+    let deleted = |c: &Change| c.index == 'D' || (c.index == ' ' && c.worktree == 'D');
+    let verb = if changes.iter().all(added) {
+        "Add"
+    } else if changes.iter().all(deleted) {
+        "Remove"
+    } else {
+        "Update"
+    };
+    let names: Vec<&str> = changes
+        .iter()
+        .map(|c| {
+            let rel = c.rel.trim_end_matches('/');
+            rel.rsplit('/').next().unwrap_or(rel)
+        })
+        .collect();
+    match names.as_slice() {
+        [] => "Update files".to_string(),
+        [a] => format!("{verb} {a}"),
+        [a, b] => format!("{verb} {a} and {b}"),
+        [a, b, c] => format!("{verb} {a}, {b} and {c}"),
+        [a, b, rest @ ..] => format!("{verb} {a}, {b} and {} other files", rest.len()),
+    }
+}
+
 /// The patch text for one hunk.
 pub fn hunk_patch(file_header: &str, hunk: &DiffHunk) -> String {
     let mut p = String::from(file_header);

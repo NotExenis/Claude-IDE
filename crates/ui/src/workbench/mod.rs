@@ -1183,6 +1183,7 @@ impl Render for Workbench {
                     .then(|| self.view_statusbar(window, cx)),
             )
             .children(self.view_toasts(cx))
+            .children(self.view_scm_diff_popup(window, cx))
             .children(self.view_palette(window, cx))
             .children(self.view_model_picker(window, cx))
             .children(self.view_remote_dialog(window, cx))

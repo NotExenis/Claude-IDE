@@ -7,6 +7,7 @@ use crate::git::{self, Change};
 use crate::widgets::{icon_button, section_label};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
+use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,10 +25,39 @@ pub struct ScmDiff {
     pub hunks: Vec<git::DiffHunk>,
     /// Showing a whole commit (history), not a working-tree change.
     pub commit: bool,
+    /// The side-by-side viewer (syntax highlighted like the editor), when the diff parsed.
+    pub view: Option<Entity<DiffState>>,
 }
 
-/// Longest diff shown line by line (the rest is cut, the file itself is unaffected).
-const DIFF_LINES: usize = 400;
+impl ScmDiff {
+    /// Builds the diff and its viewer.
+    pub fn new(
+        rel: String,
+        staged: bool,
+        text: String,
+        (header, hunks): (String, Vec<git::DiffHunk>),
+        commit: bool,
+        cx: &mut Context<Workbench>,
+    ) -> Self {
+        let files = DiffFile::parse(&git::viewer_patch(&text, &rel)).unwrap_or_default();
+        let view = (!files.is_empty()).then(|| {
+            cx.new(|cx| {
+                DiffState::new(files, cx)
+                    .with_mode(DiffMode::Split)
+                    .with_context_lines(Some(5))
+            })
+        });
+        Self {
+            rel,
+            staged,
+            text,
+            header,
+            hunks,
+            commit,
+            view,
+        }
+    }
+}
 
 impl Workbench {
     pub(crate) fn show_source_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -157,30 +187,49 @@ impl Workbench {
         if self.scm_amend {
             return self.scm_amend_commit(window, cx);
         }
-        let msg = self.scm_input.read(cx).value().trim().to_string();
-        let has_staged = self
-            .git
-            .as_ref()
-            .is_some_and(|g| g.changes.iter().any(Change::is_staged));
-        let merging = self.git.as_ref().is_some_and(|g| g.merging);
+        let typed = self.scm_input.read(cx).value().trim().to_string();
+        let Some(g) = self.git.as_ref() else {
+            return;
+        };
+        let has_staged = g.changes.iter().any(Change::is_staged);
+        let merging = g.merging;
         // Nothing staged but other changes exist: commit them all, like VS Code does.
         let stage_all = !has_staged
             && !merging
-            && self.git.as_ref().is_some_and(|g| {
-                g.changes
-                    .iter()
-                    .any(|c| c.is_unstaged() && !c.is_conflict())
-            });
-        if msg.is_empty() || !(has_staged || merging || stage_all) {
+            && g.changes
+                .iter()
+                .any(|c| c.is_unstaged() && !c.is_conflict());
+        if !(has_staged || merging || stage_all) {
+            return;
+        }
+        // No message typed: a short one is made from the files being committed.
+        let msg = if !typed.is_empty() || merging {
+            typed
+        } else {
+            let included: Vec<Change> = g
+                .changes
+                .iter()
+                .filter(|c| !c.is_conflict() && if has_staged { c.is_staged() } else { true })
+                .cloned()
+                .collect();
+            git::suggest_message(&included)
+        };
+        if msg.is_empty() {
             return;
         }
         self.scm_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.scm_run("Committed.", window, cx, move |root| {
+        self.scm_run("Committed and pushed", window, cx, move |root| {
             if stage_all {
                 git::stage(&root, &[".".to_string()])?;
             }
-            git::commit(&root, &msg).map_err(Into::into)
+            git::commit(&root, &msg)?;
+            git::push_checked(&root).map_err(|mut f| {
+                if f.login_command.is_none() && !f.no_remote {
+                    f.message = format!("Committed, but the push failed: {}", f.message);
+                }
+                f
+            })
         });
     }
 
@@ -276,14 +325,7 @@ impl Workbench {
                 } else {
                     git::split_diff(&text)
                 };
-                this.scm_diff = Some(ScmDiff {
-                    rel,
-                    staged,
-                    text,
-                    header,
-                    hunks,
-                    commit: false,
-                });
+                this.scm_diff = Some(ScmDiff::new(rel, staged, text, (header, hunks), false, cx));
                 cx.notify();
             })
             .ok();
@@ -382,10 +424,12 @@ impl Workbench {
         let amend = self.scm_amend;
         // A merge can be finished without staged changes (git makes the merge commit).
         let stage_all = staged.is_empty() && !g.merging && !unstaged.is_empty();
-        let can_commit =
-            !busy && has_message && (amend || g.merging || !staged.is_empty() || stage_all);
+        // Without a typed message a short one is made automatically (but amending needs one).
+        let can_commit = !busy
+            && (has_message || (!amend && !g.merging))
+            && (amend || g.merging || !staged.is_empty() || stage_all);
 
-        let mut sync = div().flex().gap_1p5();
+        let mut sync = div().flex().flex_wrap().gap_1p5();
         sync = sync
             .child(
                 Button::new("scm-commit")
@@ -395,16 +439,16 @@ impl Workbench {
                     .label(if amend {
                         "Amend commit".to_string()
                     } else if stage_all {
-                        format!("Commit all ({})", unstaged.len())
+                        format!("Commit all & push ({})", unstaged.len())
                     } else {
-                        format!("Commit ({})", staged.len())
+                        format!("Commit & push ({})", staged.len())
                     })
                     .tooltip(if busy {
                         "Another git operation is still running"
                     } else if !has_message {
-                        "Type a commit message first"
+                        "No message typed: a short one is made from the file names"
                     } else {
-                        "Commit"
+                        "Commit, then push to the remote"
                     })
                     .disabled(!can_commit)
                     .on_click(cx.listener(|this, _, w, cx| this.scm_commit(w, cx))),
@@ -443,6 +487,7 @@ impl Workbench {
             .id("scm-lists")
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -461,11 +506,12 @@ impl Workbench {
         }
         lists = lists.child(self.scm_extras_view(cx));
 
-        let diff = self.scm_diff.as_ref().map(|d| self.scm_diff_view(d, cx));
         wrap(
             div()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
+                .overflow_x_hidden()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -515,7 +561,6 @@ impl Workbench {
                 )
                 .child(sync)
                 .child(lists)
-                .children(diff)
                 .into_any_element(),
         )
     }
@@ -674,109 +719,107 @@ impl Workbench {
         col.into_any_element()
     }
 
+    /// The open diff as a window over the workbench: click outside it (or X) to close.
+    pub(crate) fn view_scm_diff_popup(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.sidebar != SidebarMode::Git {
+            return None;
+        }
+        let d = self.scm_diff.as_ref()?;
+        let theme = cx.theme().clone();
+        let size = window.viewport_size();
+        // Never larger than the window, however small it is.
+        let (vw, vh) = (f32::from(size.width), f32::from(size.height));
+        let w = (vw - if vw < 700. { 24. } else { 120. }).clamp(200., 1100.);
+        let h = (vh - if vh < 500. { 24. } else { 140. }).clamp(150., 800.);
+        Some(
+            div()
+                .id("scm-diff-overlay")
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_center()
+                .bg(theme.overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.scm_diff = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+                        .child(self.scm_diff_view(d, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn scm_diff_view(&self, d: &ScmDiff, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let mut body = div()
-            .id("scm-diff-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_scroll()
-            .p_2()
-            .font_family("monospace")
-            .text_xs();
-        let line_color = |line: &str| {
-            if line.starts_with("+++") || line.starts_with("---") {
-                theme.muted_foreground
-            } else if line.starts_with('+') {
-                theme.success
-            } else if line.starts_with('-') {
-                theme.danger
-            } else if line.starts_with("@@") {
-                theme.info
-            } else {
-                theme.foreground
-            }
+        // Stage or unstage one part of the change at a time (working-tree diffs only).
+        let parts = (!d.commit && !d.hunks.is_empty()).then(|| {
+            let staged = d.staged;
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .pb_1()
+                .children(d.hunks.iter().enumerate().map(|(hi, h)| {
+                    let range = h
+                        .header
+                        .trim_start_matches('@')
+                        .trim_start()
+                        .split(" @@")
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    Button::new(("hunk", hi))
+                        .xsmall()
+                        .label(format!(
+                            "{} part {} ({range})",
+                            if staged { "Unstage" } else { "Stage" },
+                            hi + 1
+                        ))
+                        .disabled(self.scm_busy)
+                        .on_click(cx.listener(move |this, _, w, cx| this.scm_apply_hunk(hi, w, cx)))
+                }))
+        });
+        let body = match &d.view {
+            Some(state) => div()
+                .flex_1()
+                .min_h_0()
+                .child(Diff::new(state).soft_wrap(true).size_full())
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .p_2()
+                .text_color(theme.muted_foreground)
+                .child(if d.text.trim().is_empty() {
+                    "No textual changes."
+                } else {
+                    "This change cannot be shown side by side (a binary file, perhaps)."
+                })
+                .into_any_element(),
         };
-        if !d.commit && !d.hunks.is_empty() {
-            // One block per hunk, each with its own button to stage or unstage just that part.
-            for line in d.header.lines() {
-                body = body.child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(theme.muted_foreground)
-                        .child(line.to_string()),
-                );
-            }
-            for (hi, h) in d.hunks.iter().enumerate() {
-                let staged = d.staged;
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .pt_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .whitespace_nowrap()
-                                .text_color(theme.info)
-                                .child(h.header.clone()),
-                        )
-                        .child(
-                            Button::new(("hunk", hi))
-                                .xsmall()
-                                .label(if staged {
-                                    "Unstage this part"
-                                } else {
-                                    "Stage this part"
-                                })
-                                .disabled(self.scm_busy)
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.scm_apply_hunk(hi, w, cx)
-                                })),
-                        ),
-                );
-                for line in h.lines.iter().take(DIFF_LINES) {
-                    body = body.child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_color(line_color(line))
-                            .child(line.clone()),
-                    );
-                }
-            }
-        } else {
-            for line in d.text.lines().take(DIFF_LINES) {
-                body = body.child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(line_color(line))
-                        .child(line.to_string()),
-                );
-            }
-        }
-        if d.text.lines().count() > DIFF_LINES {
-            body = body.child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child("… more lines not shown"),
-            );
-        }
-        if d.text.trim().is_empty() {
-            body = body.child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child("No textual changes."),
-            );
-        }
         div()
-            .h(px(260.))
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
             .child(
                 div()
                     .flex()
@@ -805,6 +848,7 @@ impl Workbench {
                         ),
                     ),
             )
+            .children(parts)
             .child(body)
             .into_any_element()
     }

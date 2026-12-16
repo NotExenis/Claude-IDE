@@ -531,14 +531,14 @@ impl Workbench {
             .and_then(|r| r)
             .unwrap_or_else(|e| e);
             this.update(cx, |this, cx| {
-                this.scm_diff = Some(ScmDiff {
-                    rel: title,
-                    staged: false,
+                this.scm_diff = Some(ScmDiff::new(
+                    title,
+                    false,
                     text,
-                    header: String::new(),
-                    hunks: Vec::new(),
-                    commit: true,
-                });
+                    (String::new(), Vec::new()),
+                    true,
+                    cx,
+                ));
                 cx.notify();
             })
             .ok();

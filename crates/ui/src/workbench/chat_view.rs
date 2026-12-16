@@ -6,6 +6,7 @@ use crate::widgets::{banner, chip, empty_state, icon_button};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::Size;
 use gpui_kit::component::*;
 use gpui_kit::*;
@@ -78,21 +79,47 @@ impl Workbench {
             );
 
         // ---- account picker ----
+        let selected = self.selected;
         let mut picker = div().flex().flex_wrap().items_center().gap_1p5();
-        let mut any_ready = false;
-        for r in self.accounts.iter().filter(|r| r.status == Status::Ready) {
-            any_ready = true;
-            let id = r.account.id;
-            picker = picker.child(chip(
-                ("acct", id as usize),
-                r.account.name.clone(),
-                self.selected == Some(id),
-                &theme,
-                cx.listener(move |this, _, _w, cx| {
-                    this.selected = Some(id);
-                    cx.notify();
-                }),
-            ));
+        let ready: Vec<(i64, String)> = self
+            .accounts
+            .iter()
+            .filter(|r| r.status == Status::Ready)
+            .map(|r| (r.account.id, r.account.name.clone()))
+            .collect();
+        let any_ready = !ready.is_empty();
+        if any_ready {
+            let current = ready
+                .iter()
+                .find(|(id, _)| Some(*id) == self.selected)
+                .map_or_else(|| "Choose an account".to_string(), |(_, n)| n.clone());
+            let me = cx.entity().downgrade();
+            picker = picker.child(
+                Button::new("account-picker")
+                    .small()
+                    .outline()
+                    .icon(Icon::new(IconName::User))
+                    .label(current)
+                    .dropdown_caret(true)
+                    .tooltip("Account used for this chat")
+                    .dropdown_menu(move |mut menu, _w, _cx| {
+                        for (id, name) in &ready {
+                            let (me, id) = (me.clone(), *id);
+                            menu = menu.item(
+                                PopupMenuItem::new(name.clone())
+                                    .checked(Some(id) == selected)
+                                    .on_click(move |_, _window, cx| {
+                                        me.update(cx, |this, cx| {
+                                            this.selected = Some(id);
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
         }
         let selected_is_cursor = self.accounts.iter().any(|r| {
             Some(r.account.id) == self.selected && r.account.provider == store::Provider::Cursor
