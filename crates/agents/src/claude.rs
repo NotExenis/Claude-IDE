@@ -49,6 +49,67 @@ fn parse_logged_in(json: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Account usage exactly as the CLI's own `/usage` command reports it (the same numbers the
+/// vendor shows for the account). Percentages are 0 to 100.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UsageReport {
+    /// The current session (5-hour) window.
+    pub session_percent: Option<f64>,
+    /// The current week, all models.
+    pub week_percent: Option<f64>,
+    /// When each window resets, as the CLI prints it (a local-time sentence, not parsed).
+    pub session_resets: Option<String>,
+    pub week_resets: Option<String>,
+}
+
+/// Reads the text `claude -p /usage` prints. Unknown lines are ignored.
+pub fn parse_usage_text(text: &str) -> UsageReport {
+    let mut r = UsageReport::default();
+    for line in text.lines() {
+        let line = line.trim();
+        let slot = if line.starts_with("Current session:") {
+            (&mut r.session_percent, &mut r.session_resets)
+        } else if line.starts_with("Current week (all models):") {
+            (&mut r.week_percent, &mut r.week_resets)
+        } else {
+            continue;
+        };
+        let rest = line.split_once(':').map_or("", |(_, v)| v);
+        *slot.0 = rest
+            .split("% used")
+            .next()
+            .and_then(|n| n.trim().parse::<f64>().ok())
+            .filter(|n| (0.0..=100.0).contains(n));
+        *slot.1 = rest
+            .split_once("resets ")
+            .map(|(_, t)| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+    }
+    r
+}
+
+/// Asks the CLI for the account's current usage (`claude -p /usage`; costs no tokens).
+pub async fn fetch_usage(dir: &Path) -> Result<UsageReport, Error> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        Command::new(crate::exe::program("claude"))
+            .args(["-p", "/usage", "--output-format", "text"])
+            .env("CLAUDE_CONFIG_DIR", dir)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::Spawn(std::io::Error::other("timed out")))??;
+    let report = parse_usage_text(&String::from_utf8_lossy(&out.stdout));
+    if report.session_percent.is_none() && report.week_percent.is_none() {
+        return Err(Error::Spawn(std::io::Error::other(
+            "the CLI did not report usage (is the account signed in?)",
+        )));
+    }
+    Ok(report)
+}
+
 /// Runs prompts through `claude -p` with stream-json output.
 pub struct ClaudeBackend;
 
@@ -220,7 +281,7 @@ fn file_change(r: &Value) -> Option<FileChange> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_line, parse_logged_in};
+    use super::{parse_line, parse_logged_in, parse_usage_text, UsageReport};
     use crate::event::AgentEvent;
 
     #[test]
@@ -296,6 +357,27 @@ mod tests {
         assert!(parse_line("not json").is_empty());
         assert!(parse_line(r#"{"type":"something_new","x":1}"#).is_empty());
         assert!(parse_line(r#"{"type":"stream_event","event":{"type":"weird"}}"#).is_empty());
+    }
+
+    #[test]
+    fn parses_the_usage_command_output() {
+        let text = "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 21% used · resets Dec 16, 4:50pm (Europe/Amsterdam)\nCurrent week (all models): 36% used · resets Dec 18, 9pm (Europe/Amsterdam)\n\nWhat's contributing to your usage?\n  88%  Start fresh\n";
+        let r = parse_usage_text(text);
+        assert_eq!(r.session_percent, Some(21.0));
+        assert_eq!(r.week_percent, Some(36.0));
+        assert_eq!(
+            r.session_resets.as_deref(),
+            Some("Dec 16, 4:50pm (Europe/Amsterdam)")
+        );
+        assert_eq!(
+            r.week_resets.as_deref(),
+            Some("Dec 18, 9pm (Europe/Amsterdam)")
+        );
+        assert_eq!(parse_usage_text("nothing useful"), UsageReport::default());
+        assert_eq!(
+            parse_usage_text("Current session: 140% used").session_percent,
+            None
+        );
     }
 
     #[test]

@@ -29,7 +29,66 @@ impl Workbench {
                 let ok = bridge::run(async move { provider::is_logged_in(provider, &dir).await })
                     .await
                     .unwrap_or(false);
-                this.update(cx, |this, cx| this.set_status(id, ok, cx)).ok();
+                this.update_in(cx, |this, window, cx| {
+                    this.set_status(id, ok, cx);
+                    this.refresh_usage(Some(id), window, cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Reads every ready Claude account's real usage from the account itself (`/usage`, which costs
+    /// nothing) and replaces what was stored. Nothing is estimated.
+    pub(crate) fn refresh_usage(
+        &mut self,
+        only: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<(i64, PathBuf)> = self
+            .accounts
+            .iter()
+            .filter(|r| r.status == Status::Ready && r.account.provider == Provider::Claude)
+            .filter(|r| only.is_none_or(|id| r.account.id == id))
+            .map(|r| (r.account.id, PathBuf::from(&r.account.dir)))
+            .collect();
+        for (id, dir) in ids {
+            cx.spawn_in(window, async move |this, cx| {
+                let res = bridge::run(async move {
+                    agents::claude::fetch_usage(&dir)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .and_then(|r| r);
+                this.update(cx, |this, cx| {
+                    let Ok(report) = res else { return };
+                    let now = crate::usage::now();
+                    let prev = this
+                        .accounts
+                        .iter()
+                        .find(|r| r.account.id == id)
+                        .and_then(|r| r.usage.clone());
+                    let rec = store::UsageRecord {
+                        account_id: id,
+                        five_hour: report.session_percent.map(|p| p / 100.0),
+                        seven_day: report.week_percent.map(|p| p / 100.0),
+                        five_hour_resets_at: None,
+                        seven_day_resets_at: None,
+                        status: prev.map(|p| p.status).unwrap_or_else(|| "allowed".into()),
+                    };
+                    let _ = this.db.set_usage(&rec);
+                    if let Some(r) = this.accounts.iter_mut().find(|r| r.account.id == id) {
+                        r.usage = Some(rec);
+                    }
+                    this.usage_asked.insert(id, now);
+                    this.usage_resets
+                        .insert(id, (report.session_resets, report.week_resets));
+                    cx.notify();
+                })
+                .ok();
             })
             .detach();
         }

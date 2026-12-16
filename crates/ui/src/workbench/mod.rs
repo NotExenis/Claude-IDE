@@ -229,6 +229,10 @@ pub struct Workbench {
     /// The open settings tab: an index into the categories, then About.
     pub(crate) settings_tab: usize,
     pub(crate) update_status: crate::update::UpdateStatus,
+    /// When each account's usage was last read from the account itself (unix seconds).
+    pub(crate) usage_asked: HashMap<i64, i64>,
+    /// The reset times the account printed, as text, per account: (session, week).
+    pub(crate) usage_resets: HashMap<i64, (Option<String>, Option<String>)>,
     pub(crate) settings_inputs: HashMap<&'static str, settings_view::SettingInput>,
     pub(crate) settings_notice: String,
     // extensions
@@ -533,6 +537,8 @@ impl Workbench {
             settings_filter,
             settings_tab: 0,
             update_status: Default::default(),
+            usage_asked: HashMap::new(),
+            usage_resets: HashMap::new(),
             settings_inputs: HashMap::new(),
             settings_notice: String::new(),
             remote: None,
@@ -590,6 +596,19 @@ impl Workbench {
                 .unwrap_or(true)
         });
         this.check_all_accounts(window, cx);
+        // Usage changes while you work elsewhere (other tools share the account): ask again now and then.
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(180))
+                .await;
+            if this
+                .update_in(cx, |this, window, cx| this.refresh_usage(None, window, cx))
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         this.sync_all_skills(window, cx);
         // Developer aid: `CLAUDE_IDE_OPEN=/path/to/file` opens a file at startup.
         #[cfg(debug_assertions)] // developer aid: compiled out of release builds

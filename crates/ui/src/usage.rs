@@ -25,23 +25,14 @@ pub struct Effective {
     pub rejected: bool,
 }
 
+/// A window exactly as the account reported it. Nothing is estimated here: when a reset time has
+/// passed the number is simply out of date, and the app refreshes it from the account.
 fn window(fraction: Option<f64>, resets_at: Option<i64>, now: i64) -> Option<Window> {
     let f = fraction?;
-    match resets_at {
-        // Window already rolled over since we last heard: usage is back to zero.
-        Some(t) if t <= now => Some(Window {
-            fraction: 0.0,
-            resets_in: None,
-        }),
-        Some(t) => Some(Window {
-            fraction: f,
-            resets_in: Some(t - now),
-        }),
-        None => Some(Window {
-            fraction: f,
-            resets_in: None,
-        }),
-    }
+    Some(Window {
+        fraction: f,
+        resets_in: resets_at.filter(|t| *t > now).map(|t| t - now),
+    })
 }
 
 pub fn effective(rec: &UsageRecord, now: i64) -> Effective {
@@ -155,18 +146,14 @@ mod tests {
     }
 
     #[test]
-    fn expired_windows_reset_to_zero() {
+    fn reported_numbers_are_shown_as_received_never_recomputed() {
+        // A reset time in the past does not zero the value: it is stale until the account is asked again.
         let e = effective(&rec(0.99, 0.5, 900, 9_000, "rejected"), 1_000);
-        assert_eq!(e.five_hour.unwrap().fraction, 0.0);
-        assert_eq!(e.severity(), Severity::Ok);
-        assert!(
-            !e.rejected,
-            "the full window rolled over, so the block is gone"
-        );
+        assert_eq!(e.five_hour.unwrap().fraction, 0.99);
+        assert_eq!(e.five_hour.unwrap().resets_in, None);
+        assert_eq!(e.seven_day.unwrap().resets_in, Some(8_000));
         let e = effective(&rec(0.99, 0.5, 2_000, 9_000, "rejected"), 1_000);
         assert!(e.rejected);
-        let e = effective(&rec(0.99, 0.99, 900, 950, "rejected"), 1_000);
-        assert_eq!(e.severity(), Severity::Ok);
     }
 
     #[test]

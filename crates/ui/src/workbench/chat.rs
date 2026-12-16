@@ -470,6 +470,8 @@ impl Workbench {
                 ..
             } => {
                 let Some(run) = self.run.take() else { return };
+                // A reply changes the account's usage: read the real number again.
+                self.refresh_usage(Some(run.account.id), window, cx);
                 self.save_tools(chat_id, &run.tools);
                 if is_error {
                     self.notice = if text.is_empty() {
