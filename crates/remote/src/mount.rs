@@ -229,8 +229,10 @@ mod tests {
         assert_eq!(a, mount_point(d, "me@host:22", "/srv/app"));
         assert_ne!(a, mount_point(d, "me@host:22", "/srv/other"));
         assert_ne!(a, mount_point(d, "me@host2:22", "/srv/app"));
+        // Windows joins with backslashes.
         assert!(a
             .to_string_lossy()
+            .replace('\\', "/")
             .starts_with("/data/remote-mounts/me-host-22-"));
     }
 
@@ -265,7 +267,8 @@ mod tests {
         );
         assert_eq!(a[0], "me@h:/srv/app");
         assert_eq!(a[1], "/mnt/x");
-        assert!(a[3].contains("BatchMode=yes") && a[3].contains("ControlPath=/cd/%C"));
+        let opts = a[3].replace('\\', "/");
+        assert!(opts.contains("BatchMode=yes") && opts.contains("ControlPath=/cd/%C"));
         let p = a.iter().position(|x| x == "-p").unwrap();
         assert_eq!(a[p + 1], "2222");
         assert!(a.ends_with(&["-o".to_string(), "IdentityFile=/k".to_string()]));

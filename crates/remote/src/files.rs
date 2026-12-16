@@ -477,7 +477,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        // macOS temp folders are symlinks (/var -> /private/var): compare real paths.
+        d.canonicalize().unwrap()
     }
 
     #[test]
