@@ -21,6 +21,15 @@ acknowledgement within a few days. Until a fix is released please keep details p
   command-injection problems in the remote file operations are in scope.
 - **Git import** (skills, extensions) clones with hooks and unusual transports disabled.
 
+## Releases and updates
+
+Releases are built by the workflow in `.github/workflows/release.yml` from a version tag, published
+as a draft that a maintainer reviews, and come with `SHA256SUMS` and GitHub build-provenance
+attestations (`gh attestation verify <file> --repo <owner>/<repo>`). The app never updates itself.
+The optional update check reports only the existence of a newer release and opens its GitHub page;
+it rejects any link outside the project's repository. Code signing for Windows and macOS is planned
+but not in place yet.
+
 ## Out of scope
 
 - Problems that need an already-malicious local user account, or a malicious `ssh` server

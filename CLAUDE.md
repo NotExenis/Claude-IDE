@@ -73,7 +73,7 @@ Dependency direction: `ui -> extensions`, `ui -> agents`, `ui -> store`, `ui -> 
 ## Privacy / safety
 
 - Treat users' emails, account names, and chat contents as private. Never put them in logs at info level or above, test fixtures, commit messages, or network requests.
-- The app makes no network calls of its own. Only the vendor CLIs talk to the network.
+- The app makes no network calls of its own. Only the vendor CLIs (and `ssh`/`git` when used) talk to the network. The single exception is the opt-in update check in `ui/src/update.rs` (off by default, one anonymous request for the latest *release*, via system `curl`, never downloads or installs). Do not add automatic downloading or installing of updates, and never update from a branch or commit.
 
 ## Commands
 

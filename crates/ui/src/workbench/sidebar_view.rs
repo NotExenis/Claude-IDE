@@ -50,12 +50,7 @@ impl Workbench {
                     .items_center()
                     .justify_center()
                     .rounded_lg()
-                    .bg(theme.primary.opacity(0.16))
-                    .child(
-                        Icon::new(IconName::Sparkles)
-                            .with_size(Size::Medium)
-                            .text_color(theme.primary),
-                    ),
+                    .child(img(crate::brand::logo()).size(px(28.))),
             )
             .child(rail_button(
                 "rail-files",
@@ -604,11 +599,7 @@ impl Workbench {
                     .items_center()
                     .gap_1p5()
                     .pr_2()
-                    .child(
-                        Icon::new(IconName::Sparkles)
-                            .with_size(Size::Small)
-                            .text_color(theme.primary),
-                    )
+                    .child(img(crate::brand::logo()).size(px(18.)))
                     .child(
                         div()
                             .text_sm()
@@ -814,6 +805,18 @@ impl Workbench {
                     .child(format!("{ready}/{total} accounts ready")),
             )
             .children(selected.map(|s| div().px_2().truncate().child(s)))
+            .children(match &self.update_status {
+                crate::update::UpdateStatus::Available(r) => {
+                    let url = r.url.clone();
+                    Some(
+                        item("status-update")
+                            .on_click(cx.listener(move |_, _, _w, cx| cx.open_url(&url)))
+                            .text_color(theme.primary)
+                            .child(format!("Update available: {}", r.version)),
+                    )
+                }
+                _ => None,
+            })
             .child(div().flex_1())
             .children(file.map(|f| div().px_2().truncate().child(f)))
     }

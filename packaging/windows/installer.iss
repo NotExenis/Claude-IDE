@@ -1,0 +1,50 @@
+; Inno Setup script. Build with:
+;   iscc /DAppVersion=0.1.0 /DSourceDir=C:\path\to\dist packaging\windows\installer.iss
+; SourceDir must contain claude-ide.exe, LICENSE-MIT, LICENSE-APACHE, NOTICE and
+; THIRD_PARTY_LICENSES.txt. Installs for the current user (no administrator rights needed).
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+#ifndef SourceDir
+  #define SourceDir "..\..\dist"
+#endif
+
+[Setup]
+AppId={{d3124cc0-cbcb-4a87-8f91-f88e99bbd80f}
+AppName=claude-ide
+AppVersion={#AppVersion}
+AppPublisher=The contributors
+AppPublisherURL=https://github.com/NotExenis/Claude-IDE
+AppSupportURL=https://github.com/NotExenis/Claude-IDE/issues
+DefaultDirName={autopf}\claude-ide
+DefaultGroupName=claude-ide
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir={#SourceDir}
+OutputBaseFilename=claude-ide-{#AppVersion}-windows-x64-setup
+SetupIconFile=..\icons\icon.ico
+UninstallDisplayIcon={app}\claude-ide.exe
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+DisableProgramGroupPage=yes
+LicenseFile={#SourceDir}\LICENSE-MIT
+
+[Files]
+Source: "{#SourceDir}\claude-ide.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\claude-ide"; Filename: "{app}\claude-ide.exe"
+Name: "{autodesktop}\claude-ide"; Filename: "{app}\claude-ide.exe"; Tasks: desktopicon
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+
+[Run]
+Filename: "{app}\claude-ide.exe"; Description: "Start claude-ide"; Flags: nowait postinstall skipifsilent

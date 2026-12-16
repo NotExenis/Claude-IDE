@@ -152,6 +152,8 @@ pub struct Tab {
     pub dirty: bool,
     /// Counts edits, so a delayed auto-save can tell whether the tab changed meanwhile.
     pub edit_gen: u64,
+    /// A save of this tab is in flight (a second one must wait for it).
+    pub saving: bool,
     /// Remote files: size+mtime when opened or last saved, to detect outside changes.
     pub stamp: Option<remote::FileStamp>,
     pub _sub: Subscription,
@@ -226,6 +228,7 @@ pub struct Workbench {
     pub(crate) settings_filter: Entity<InputState>,
     /// The open settings tab: an index into the categories, then About.
     pub(crate) settings_tab: usize,
+    pub(crate) update_status: crate::update::UpdateStatus,
     pub(crate) settings_inputs: HashMap<&'static str, settings_view::SettingInput>,
     pub(crate) settings_notice: String,
     // extensions
@@ -529,6 +532,7 @@ impl Workbench {
             tool_input,
             settings_filter,
             settings_tab: 0,
+            update_status: Default::default(),
             settings_inputs: HashMap::new(),
             settings_notice: String::new(),
             remote: None,
@@ -605,6 +609,9 @@ impl Workbench {
         }
         this.apply_settings(window, cx);
         this.reload_extensions(window, cx);
+        if this.settings.bool("check_updates") {
+            this.check_for_updates(window, cx);
+        }
         // Developer aids: install an extension folder / pick a theme without clicking.
         #[cfg(debug_assertions)] // developer aid: compiled out of release builds
         if let Ok(dir) = std::env::var("CLAUDE_IDE_EXT_INSTALL") {
@@ -618,6 +625,10 @@ impl Workbench {
                 }
                 None => eprintln!("extension rejected: {:?}", report.errors),
             }
+        }
+        #[cfg(debug_assertions)] // developer aid: compiled out of release builds
+        if let Ok(t) = std::env::var("CLAUDE_IDE_SETTINGS_TAB") {
+            this.settings_tab = t.parse().unwrap_or(0);
         }
         #[cfg(debug_assertions)] // developer aid: compiled out of release builds
         if let Ok(t) = std::env::var("CLAUDE_IDE_THEME") {

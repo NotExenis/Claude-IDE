@@ -10,6 +10,7 @@ mod provider;
 mod settings;
 mod terminal_keys;
 mod theme;
+mod update;
 mod usage;
 mod widgets;
 mod workbench;
@@ -38,6 +39,7 @@ fn main() {
                     ..gpui_kit::component::TitleBar::title_bar_options()
                 }),
                 window_min_size: Some(size(px(900.), px(560.))),
+                app_id: Some(brand::APP_ID.into()),
                 window_decorations: Some(WindowDecorations::Client),
                 ..gpui_kit::component::TitleBar::window_options()
             };

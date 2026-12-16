@@ -1,5 +1,6 @@
 //! The settings page, rendered from the registry in `crate::settings`.
 use super::{Screen, Workbench};
+use crate::bridge;
 use crate::settings::{self, Def, Kind, CATEGORIES, TOOL_PRESETS};
 use crate::widgets::{self, chip};
 use gpui_kit::assets::IconName;
@@ -78,6 +79,93 @@ impl Workbench {
             self.refresh_tree(window, cx);
         }
         cx.notify();
+    }
+
+    /// One anonymous request for the latest release; the result only informs.
+    pub(crate) fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_status == crate::update::UpdateStatus::Checking {
+            return;
+        }
+        self.update_status = crate::update::UpdateStatus::Checking;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = bridge::run(async { crate::update::fetch_latest(crate::brand::REPO).await })
+                .await
+                .and_then(|r| r);
+            this.update(cx, |this, cx| {
+                use crate::update::{is_newer, UpdateStatus, CURRENT};
+                this.update_status = match res {
+                    Ok(r) if is_newer(CURRENT, &r.version) => UpdateStatus::Available(r),
+                    Ok(_) => UpdateStatus::UpToDate,
+                    Err(e) => UpdateStatus::Failed(e),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The user clicked "Update now": download, verify and install the release shown. Nothing is
+    /// kept unless the signed checksums and the file's hash both verify (see `update.rs`).
+    pub(crate) fn start_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::update::{apply_update, platform, signing_key, Applied, UpdateStatus};
+        let UpdateStatus::Available(release) = self.update_status.clone() else {
+            return;
+        };
+        let Some(key) = signing_key() else {
+            self.update_status = UpdateStatus::Failed(
+                "this build has no release signing key, so updates cannot be verified. Download the release by hand.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        self.update_status = UpdateStatus::Installing;
+        cx.notify();
+        let work = self.root.join("updates").join(&release.version);
+        cx.spawn_in(window, async move |this, cx| {
+            let w = work.clone();
+            let res = bridge::run(async move {
+                tokio::task::spawn_blocking(move || apply_update(&release, &platform(), &w, &key))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
+            })
+            .await
+            .and_then(|r| r);
+            let _ = std::fs::remove_dir_all(&work);
+            this.update(cx, |this, cx| {
+                this.update_status = match res {
+                    Ok(Applied::Restart(p)) => UpdateStatus::ReadyToRestart(p),
+                    Ok(Applied::Installer(p)) => UpdateStatus::InstallerReady(p),
+                    Err(e) => UpdateStatus::Failed(e),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts the new AppImage, or the verified installer, and closes this app. Unsaved edits
+    /// block it (the usual close warning), so nothing is lost.
+    pub(crate) fn finish_update(&mut self, cx: &mut Context<Self>) {
+        use crate::update::UpdateStatus;
+        let program = match &self.update_status {
+            UpdateStatus::ReadyToRestart(p) | UpdateStatus::InstallerReady(p) => p.clone(),
+            _ => return,
+        };
+        if !self.should_close(cx) {
+            return;
+        }
+        match std::process::Command::new(&program).spawn() {
+            Ok(_) => cx.quit(),
+            Err(e) => {
+                self.update_status =
+                    UpdateStatus::Failed(format!("could not start {}: {e}", program.display()));
+                cx.notify();
+            }
+        }
     }
 
     fn add_tool_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -482,15 +570,122 @@ impl Workbench {
         }
         if about_tab || about_match {
             let data: PathBuf = self.root.clone();
+            let status = match &self.update_status {
+                crate::update::UpdateStatus::Idle => String::new(),
+                crate::update::UpdateStatus::Checking => "Checking…".into(),
+                crate::update::UpdateStatus::UpToDate => "You have the latest release.".into(),
+                crate::update::UpdateStatus::Available(r) => {
+                    format!("Version {} is available.", r.version)
+                }
+                crate::update::UpdateStatus::Installing => {
+                    "Downloading and verifying the update…".into()
+                }
+                crate::update::UpdateStatus::ReadyToRestart(_) => {
+                    "Updated. Restart to use the new version.".into()
+                }
+                crate::update::UpdateStatus::InstallerReady(_) => {
+                    "Downloaded and verified. Run the installer to finish.".into()
+                }
+                crate::update::UpdateStatus::Failed(e) => format!("Could not update: {e}"),
+            };
+            let platform = crate::update::platform();
+            let can_install = !matches!(platform, crate::update::Platform::Manual(_))
+                && crate::update::signing_key().is_some();
+            let manual_hint = match (&self.update_status, &platform) {
+                (crate::update::UpdateStatus::Available(_), crate::update::Platform::Manual(why)) => {
+                    Some((*why).to_string())
+                }
+                (crate::update::UpdateStatus::Available(_), _) if crate::update::signing_key().is_none() => {
+                    Some("This build has no release signing key yet, so it cannot verify updates itself.".to_string())
+                }
+                _ => None,
+            };
+            let restart_label = match &self.update_status {
+                crate::update::UpdateStatus::ReadyToRestart(_) => Some("Restart now"),
+                crate::update::UpdateStatus::InstallerReady(_) => Some("Run installer"),
+                _ => None,
+            };
+            let release_url = match &self.update_status {
+                crate::update::UpdateStatus::Available(r) => Some(r.url.clone()),
+                _ => None,
+            };
             page = page
                 .child(div().pt_2().child(widgets::section_label("About", &theme)))
                 .child(
-                    widgets::card(&theme).gap_1().child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Data folder: {}", data.display())),
-                    ),
+                    widgets::card(&theme)
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{} {}", crate::brand::APP_NAME, crate::update::CURRENT)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("check-updates")
+                                        .small()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .label("Check for updates")
+                                        .disabled(matches!(
+                                            self.update_status,
+                                            crate::update::UpdateStatus::Checking
+                                                | crate::update::UpdateStatus::Installing
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.check_for_updates(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                                .children(release_url.clone().map(|u| {
+                                    Button::new("open-release")
+                                        .small()
+                                        .label("Release page")
+                                        .on_click(cx.listener(move |_, _, _w, cx| cx.open_url(&u)))
+                                }))
+                                .children(
+                                    (release_url.is_some() && can_install).then(|| {
+                                        Button::new("update-now")
+                                            .small()
+                                            .primary()
+                                            .icon(Icon::new(IconName::Download))
+                                            .label("Update now")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.start_update(window, cx)
+                                            }))
+                                    }),
+                                )
+                                .children(restart_label.map(|label| {
+                                    Button::new("update-restart")
+                                        .small()
+                                        .primary()
+                                        .label(label)
+                                        .on_click(cx.listener(|this, _, _w, cx| this.finish_update(cx)))
+                                })),
+                        )
+                        .children(manual_hint.map(|h| {
+                            div().text_xs().text_color(theme.muted_foreground).child(h)
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Checking sends one anonymous request to GitHub. Updating happens only when you click, from a tagged release, and only if its signature and checksum verify."),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("Data folder: {}", data.display())),
+                        ),
                 );
         }
         if !self.settings_notice.is_empty() {

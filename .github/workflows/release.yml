@@ -1,41 +1,144 @@
-name: Release build
+name: Release
 
-# Builds binaries for the three systems when a version tag is pushed, and collects the third-party
-# license texts that must accompany them. Signing/notarization is not set up yet.
+# Push a tag like v0.1.0 (it must match the version in Cargo.toml). This builds an AppImage for
+# Linux and an installer + zip for Windows, writes SHA256SUMS, attests build provenance, and
+# creates a DRAFT GitHub release for you to review and publish by hand.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build:
-    name: build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+  version:
+    name: check the tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - name: Linux build dependencies
-        if: runner.os == 'Linux'
+      - id: v
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$cargo_version" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${cargo_version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_version}"
+            exit 1
+          fi
+
+  linux:
+    name: AppImage (Linux)
+    needs: version
+    # An old distribution on purpose: the AppImage needs at least the glibc it was built with.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p ui
+      - run: cargo build --release --locked -p ui
       - name: Third-party licenses
         run: python3 scripts/third-party-licenses.py > THIRD_PARTY_LICENSES.txt
-        shell: bash
-      - name: Collect
-        shell: bash
+      - name: Install appimagetool (pinned version, checksum verified)
         run: |
-          mkdir dist
-          cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.txt dist/
-          if [ "$RUNNER_OS" = "Windows" ]; then cp target/release/ui.exe dist/; else cp target/release/ui dist/; fi
+          expected=$(tr -d ' \n' < packaging/appimage/appimagetool.sha256)
+          case "$expected" in
+            ''|PLACEHOLDER*) echo "::error::fill in packaging/appimage/appimagetool.sha256 (see packaging/README.md)"; exit 1;;
+          esac
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+          echo "$expected  appimagetool" | sha256sum -c -
+          chmod +x appimagetool
+          echo "APPIMAGETOOL=$PWD/appimagetool" >> "$GITHUB_ENV"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+      - name: Build the AppImage
+        run: packaging/appimage/build-appimage.sh target/release/ui "${{ needs.version.outputs.version }}" dist
       - uses: actions/upload-artifact@v4
         with:
-          name: app-${{ matrix.os }}
-          path: dist
+          name: linux
+          path: dist/*
+
+  windows:
+    name: installer + zip (Windows)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p ui
+      - name: Collect files
+        shell: bash
+        run: |
+          python3 scripts/third-party-licenses.py > THIRD_PARTY_LICENSES.txt
+          mkdir -p dist/stage
+          cp target/release/ui.exe dist/stage/claude-ide.exe
+          cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.txt dist/stage/
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path dist/stage/* -DestinationPath "dist/claude-ide-${{ needs.version.outputs.version }}-windows-x64.zip"
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ needs.version.outputs.version }}" "/DSourceDir=$PWD\dist\stage" packaging\windows\installer.iss
+          Move-Item "dist\stage\claude-ide-${{ needs.version.outputs.version }}-windows-x64-setup.exe" dist\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+
+  publish:
+    name: draft release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        run: cd assets && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Sign the checksums (the app only installs updates signed with this key)
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "::warning::RELEASE_SIGNING_KEY is not set: this release is unsigned, so the app will refuse to install it (users can still download it by hand)"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/release-key"
+          ssh-keygen -Y sign -n claude-ide-release -f "$RUNNER_TEMP/release-key" assets/SHA256SUMS
+          rm -f "$RUNNER_TEMP/release-key"
+          # The secret must match the public key built into the app, or no installed app could verify it.
+          pub=$(tr -s ' \n' ' ' < packaging/release-signing.pub | cut -d' ' -f1,2)
+          case "$pub" in ssh-ed25519\ *) ;; *) echo "::error::packaging/release-signing.pub still holds the placeholder"; exit 1;; esac
+          echo "claude-ide-release namespaces=\"claude-ide-release\" $pub" > "$RUNNER_TEMP/allowed"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed" -I claude-ide-release -n claude-ide-release \
+            -s assets/SHA256SUMS.sig < assets/SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'assets/*'
+      - name: Create the draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: assets/*

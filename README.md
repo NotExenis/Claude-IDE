@@ -1,4 +1,4 @@
-# claude-ide (working name)
+# claude-ide
 
 A fast, native code editor with a built-in AI chat, written in Rust. It does not talk to any
 AI service itself: it drives the command-line tools you already have (`claude`, `cursor-agent`)
@@ -31,7 +31,10 @@ history** across all of them, switching explicitly whenever you like.
 ## Privacy and safety
 
 - The app makes **no network connections of its own** and has no telemetry. Only the CLIs you
-  installed (and `ssh`/`git` when you use those features) touch the network.
+  installed (and `ssh`/`git` when you use those features) touch the network. The one exception is
+  an **optional update check** (Settings, off by default): one anonymous request to GitHub for
+  the latest *release*, through the system `curl`. It only tells you a newer version exists; it
+  never downloads or installs anything.
 - It never reads, copies or transmits your login tokens: you sign in through each CLI's own
   flow, and each account lives in its own isolated config folder.
 - Chat history is stored locally in a SQLite file in your user data folder (not encrypted).
@@ -50,6 +53,34 @@ history** across all of them, switching explicitly whenever you like.
 | AI on remote folders (`sshfs`) | yes | no | needs macFUSE (untested) |
 
 Windows is the next focus. If you try it, bug reports with details are very welcome.
+
+## Install
+
+Download from the [Releases](https://github.com/NotExenis/Claude-IDE/releases) page (verify the
+file against `SHA256SUMS`; releases also carry GitHub build-provenance attestations):
+
+- **Linux**: `claude-ide-<version>-x86_64.AppImage`. `chmod +x` it and run it. For the icon in
+  your taskbar, run it once from the AppImage menu entry of your launcher or use
+  `packaging/linux/install-desktop.sh`. Delta updates are available with
+  [AppImageUpdate](https://github.com/AppImage/AppImageUpdate) if you want them; nothing updates
+  by itself.
+- **Windows**: `claude-ide-<version>-windows-x64-setup.exe` (installs for your user, no
+  administrator rights) or the portable `.zip`. The builds are **not code-signed yet**, so
+  Windows SmartScreen will warn ("unrecognized app"): choose *More info* -> *Run anyway*, or build from
+  source.
+
+### Updates
+
+Updates are **never automatic**, and the app never follows a branch or commit. Releases are tagged
+and published by the maintainers; you choose when to install one. Settings -> About has a
+"Check for updates" button, and Settings -> General can check once at startup (off by default).
+Checking only reports that a newer release exists.
+
+If one exists, **Update now** downloads it, but installs it only if the release's `SHA256SUMS` carry
+a valid signature from the project's release key (built into the app) and the download matches its
+checksum; otherwise it is discarded and your installed copy is untouched. It works for the AppImage
+(replaced in place, then "Restart now") and on Windows (runs the verified installer). Other installs
+get a link to the release page. Details and the maintainer setup: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Build and run
 

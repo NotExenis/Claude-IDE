@@ -12,8 +12,14 @@ Working notes on where the project is going. Not a promise.
   OpenSSH multiplexing (a persistent `ssh` process speaking a small protocol would fix it).
 - **macOS**: build the UI, platform shortcuts (Cmd), `macFUSE`/`sshfs` handling, signing and
   notarization.
-- CI on all three systems (workflow in `.github/workflows`), release binaries with
-  `THIRD_PARTY_LICENSES.txt`.
+- CI on all three systems (workflow in `.github/workflows`), release packages with
+  `THIRD_PARTY_LICENSES.txt` (done: AppImage + Windows installer; macOS `.app` later).
+- **Code signing**: Windows (a free option for open source is SignPath Foundation; otherwise
+  Azure Trusted Signing) and macOS notarization. Until then installers show SmartScreen warnings.
+- **Pin CI actions to commit SHAs** (they use version tags now) and add `cargo deny` / dependency review.
+- **Updates stay user-driven.** Possible later: an in-app "download and verify" flow that checks a
+  signature (not just a hash) before running an installer, still only for tagged releases and only
+  when the user clicks. Never from a branch or commit.
 
 ## Product
 

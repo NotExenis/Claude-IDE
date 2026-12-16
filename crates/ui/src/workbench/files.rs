@@ -387,32 +387,44 @@ impl Workbench {
         self.install_completions(&editor, &path, cx);
         let id = editor.entity_id();
         // `set_value` emits no Change, so only real edits mark the tab dirty.
-        let sub = cx.subscribe_in(
-            &editor,
-            window,
-            move |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    let mut pending: Option<(PathBuf, u64)> = None;
-                    if let Some(t) = this.tabs.iter_mut().find(|t| t.editor.entity_id() == id) {
-                        t.edit_gen += 1;
-                        pending = Some((t.path.clone(), t.edit_gen));
-                        if !t.dirty {
-                            t.dirty = true;
-                            cx.notify();
+        let sub =
+            cx.subscribe_in(
+                &editor,
+                window,
+                move |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let mut pending: Option<(PathBuf, u64)> = None;
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.editor.entity_id() == id) {
+                            t.edit_gen += 1;
+                            pending = Some((t.path.clone(), t.edit_gen));
+                            if !t.dirty {
+                                t.dirty = true;
+                                cx.notify();
+                            }
+                        }
+                        // "Instant" waits a beat so it does not save on every keystroke (longer over ssh).
+                        let delay =
+                            match this.settings.text("auto_save").as_str() {
+                                "instant" => Some(std::time::Duration::from_millis(
+                                    if this.remote.is_some() { 1500 } else { 400 },
+                                )),
+                                "delay" => Some(std::time::Duration::from_secs(
+                                    this.settings.int("auto_save_seconds") as u64,
+                                )),
+                                _ => None,
+                            };
+                        if let (Some((path, gen)), Some(delay)) = (pending, delay) {
+                            this.schedule_auto_save(path, gen, delay, window, cx);
                         }
                     }
-                    let secs = this.settings.int("auto_save_seconds") as u64;
-                    if let (Some((path, gen)), true) = (pending, secs > 0) {
-                        this.schedule_auto_save(path, gen, secs, window, cx);
-                    }
-                }
-            },
-        );
+                },
+            );
         self.tabs.push(Tab {
             path,
             editor,
             dirty: false,
             edit_gen: 0,
+            saving: false,
             stamp,
             _sub: sub,
         });
@@ -464,7 +476,7 @@ impl Workbench {
     }
 
     pub(crate) fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_tab(self.active, window, cx);
+        self.save_tab(self.active, false, window, cx);
     }
 
     /// Applies the editor settings to one editor (also used when they change).
@@ -502,26 +514,36 @@ impl Workbench {
         });
     }
 
-    /// Saves the tab `secs` after its last edit, if it has not changed since (`gen`).
+    /// Saves the tab `delay` after its last edit, if it has not changed since (`gen`).
+    /// If an earlier save is still running it tries again shortly.
     fn schedule_auto_save(
         &mut self,
         path: PathBuf,
         gen: u64,
-        secs: u64,
+        delay: std::time::Duration,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(secs))
-                .await;
+            cx.background_executor().timer(delay).await;
             this.update_in(cx, |this, window, cx| {
-                if let Some(i) = this
+                let Some(i) = this
                     .tabs
                     .iter()
                     .position(|t| t.path == path && t.edit_gen == gen && t.dirty)
-                {
-                    this.save_tab(i, window, cx);
+                else {
+                    return;
+                };
+                if this.tabs[i].saving {
+                    this.schedule_auto_save(
+                        path.clone(),
+                        gen,
+                        std::time::Duration::from_millis(300),
+                        window,
+                        cx,
+                    );
+                } else {
+                    this.save_tab(i, true, window, cx);
                 }
             })
             .ok();
@@ -529,17 +551,34 @@ impl Workbench {
         .detach();
     }
 
-    pub(crate) fn save_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Saves one tab. `auto` marks an automatic save: it writes the text as typed (no
+    /// whitespace cleanup under your cursor) and never overwrites a file that changed on the
+    /// server; only an explicit save can do that.
+    pub(crate) fn save_tab(
+        &mut self,
+        index: usize,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        let (path, editor) = (tab.path.clone(), tab.editor.clone());
+        if tab.saving {
+            return;
+        }
+        let (path, editor, saved_gen) = (tab.path.clone(), tab.editor.clone(), tab.edit_gen);
         let original = editor.read(cx).value().to_string();
-        let text = workspace::prepare_for_save(
-            &original,
-            self.settings.bool("trim_trailing_whitespace"),
-            self.settings.bool("final_newline"),
-        );
+        let text = if auto {
+            original.clone()
+        } else {
+            workspace::prepare_for_save(
+                &original,
+                self.settings.bool("trim_trailing_whitespace"),
+                self.settings.bool("final_newline"),
+            )
+        };
+        self.tabs[index].saving = true;
         if text != original {
             // Show what is saved, keeping the cursor where it was.
             let shown = text.clone();
@@ -551,7 +590,7 @@ impl Workbench {
         }
         let remote = self.remote.clone();
         // After a conflict the user saves again to overwrite: drop the stamp check.
-        let stamp = if self.overwrite_ok.as_ref() == Some(&path) {
+        let stamp = if !auto && self.overwrite_ok.as_ref() == Some(&path) {
             None
         } else {
             self.tabs.get(index).and_then(|t| t.stamp.clone())
@@ -575,10 +614,16 @@ impl Workbench {
             .map_err(|e| (false, e))
             .and_then(|r| r);
             this.update(cx, |this, cx| {
+                if let Some(t) = this.tabs.iter_mut().find(|t| t.path == path) {
+                    t.saving = false;
+                }
                 match res {
                     Ok(new_stamp) => {
                         if let Some(t) = this.tabs.iter_mut().find(|t| t.path == path) {
-                            t.dirty = false;
+                            // Edits typed while the save ran are not saved yet: stay dirty.
+                            if t.edit_gen == saved_gen {
+                                t.dirty = false;
+                            }
                             if new_stamp.is_some() {
                                 t.stamp = new_stamp;
                             }
@@ -588,9 +633,10 @@ impl Workbench {
                         this.quit_armed = false;
                     }
                     Err((true, _)) => {
+                        // Only an explicit save may overwrite: arm it for the next Ctrl+S.
                         this.overwrite_ok = Some(path.clone());
                         this.editor_notice = format!(
-                            "“{}” changed on the server since you opened it. Press Ctrl+S again to overwrite it.",
+                            "“{}” changed on the server since you opened it. Press Ctrl+S to overwrite it.",
                             file_name(&path)
                         );
                     }

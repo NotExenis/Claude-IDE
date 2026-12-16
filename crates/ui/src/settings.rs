@@ -130,6 +130,7 @@ pub const DEFS: &[Def] = &[
     // ---- General ----
     b("restore_workspace", "General", "Reopen the last folder at startup", "Local folders and, when the server lets you in without a prompt, remote ones.", true),
     n("ui_font_size", "General", "Interface font size", "Text size of the whole interface (not the editor or terminal).", 14, 11, 20, 1, "px"),
+    b("check_updates", "General", "Check for updates at startup", "Asks GitHub once, anonymously, whether a newer release exists and tells you. It never downloads or installs anything. Off by default; you can also check by hand under About.", false),
     b("show_status_bar", "General", "Show the status bar", "The thin bar at the bottom with account health and file info.", true),
     b("confirm_delete", "General", "Ask before moving files to the trash", "Local files only. Deleting on a server always asks.", true),
     // ---- Editor ----
@@ -144,7 +145,17 @@ pub const DEFS: &[Def] = &[
     b("smart_indent", "Editor", "Smart indent", "Keep the indentation of the previous line, and indent after an opening bracket.", true),
     b("trim_trailing_whitespace", "Editor", "Trim trailing whitespace on save", "Remove spaces and tabs at the end of lines when saving.", false),
     b("final_newline", "Editor", "Ensure a final newline on save", "End every saved file with exactly one newline.", false),
-    n("auto_save_seconds", "Editor", "Auto save after", "Save a changed file this long after your last edit. 0 turns it off.", 0, 0, 600, 5, "s"),
+    Def {
+        key: "auto_save",
+        category: "Editor",
+        title: "Auto save",
+        desc: "Save changed files by themselves. Instantly saves a moment after you stop typing (a little later on remote servers). Trimming whitespace and the final newline are only applied when you save with Ctrl+S.",
+        kind: Kind::Choice {
+            default: "instant",
+            options: &[("instant", "Instantly"), ("delay", "After a delay"), ("off", "Off")],
+        },
+    },
+    n("auto_save_seconds", "Editor", "Auto save delay", "How long to wait after your last edit when auto save is set to After a delay.", 5, 1, 600, 1, "s"),
     n("max_file_mb", "Editor", "Largest file to open", "Bigger files are not opened in the editor.", 5, 1, 50, 1, "MB"),
     // ---- Explorer ----
     b("show_hidden_files", "Explorer", "Show hidden files", "Files and folders whose name starts with a dot.", true),
