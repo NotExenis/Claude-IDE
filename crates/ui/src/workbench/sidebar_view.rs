@@ -1,5 +1,7 @@
 use super::files::file_name;
+use super::fs_ops::{DragGhost, DraggedPath};
 use super::{FsKind, Screen, SidebarMode, Status, Workbench};
+use crate::git::FileState;
 use crate::widgets::{self, dot, file_icon, glyph, icon_button, rail_button, section_label};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
@@ -12,8 +14,30 @@ use gpui_kit::*;
 use std::path::Path;
 
 const RAIL_WIDTH: f32 = 52.;
-const SIDEBAR_WIDTH: f32 = 256.;
+const SIDEBAR_MIN: f32 = 180.;
+const SIDEBAR_MAX: f32 = 640.;
+
+/// Dragged by the side bar's edge to resize it.
+struct ResizeSidebar;
+
+/// The drag shows nothing: the bar itself follows the pointer.
+struct NoGhost;
+
+impl Render for NoGhost {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 const ROW_HEIGHT: f32 = 26.;
+
+/// One visible row of the file tree.
+#[derive(Clone)]
+pub(crate) struct TreeRow {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+}
 
 impl Workbench {
     /// The narrow icon strip on the far left: sidebar modes on top, pages below.
@@ -24,6 +48,7 @@ impl Workbench {
         let files = mode(self, SidebarMode::Files);
         let search = mode(self, SidebarMode::Search);
         let chats = mode(self, SidebarMode::Chats);
+        let git = mode(self, SidebarMode::Git);
         let skills = self.screen == Screen::Skills;
         let accounts = self.screen == Screen::Accounts;
         let hosts = self.screen == Screen::Hosts;
@@ -67,6 +92,14 @@ impl Workbench {
                 search,
                 &theme,
                 cx.listener(|this, _, _w, cx| this.show_sidebar(SidebarMode::Search, cx)),
+            ))
+            .child(rail_button(
+                "rail-git",
+                IconName::GitBranch,
+                "Source Control",
+                git,
+                &theme,
+                cx.listener(|this, _, window, cx| this.show_source_control(window, cx)),
             ))
             .child(rail_button(
                 "rail-chats",
@@ -154,6 +187,19 @@ impl Workbench {
             ))
     }
 
+    pub(crate) fn sidebar_on_right(&self) -> bool {
+        self.settings.text("sidebar_side") == "right"
+    }
+
+    /// Saves the width reached by dragging the side bar's edge.
+    fn commit_sidebar_width(&mut self, cx: &mut Context<Self>) {
+        if let Some(w) = self.sidebar_drag_width.take() {
+            self.settings
+                .set(&self.db, "sidebar_width", &(w.round() as i64).to_string());
+            cx.notify();
+        }
+    }
+
     pub(crate) fn view_sidebar(
         &mut self,
         window: &mut Window,
@@ -164,18 +210,54 @@ impl Workbench {
             SidebarMode::Files => self.sidebar_files(window, cx).into_any_element(),
             SidebarMode::Chats => self.sidebar_chats(window, cx).into_any_element(),
             SidebarMode::Search => self.sidebar_search(cx).into_any_element(),
+            SidebarMode::Git => self.sidebar_git(cx).into_any_element(),
         };
+        let right = self.sidebar_on_right();
+        let width = self
+            .sidebar_drag_width
+            .unwrap_or(self.settings.int("sidebar_width") as f32);
+        let handle = div()
+            .id("sidebar-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(6.))
+            .when(right, |d| d.left(px(-3.)))
+            .when(!right, |d| d.right(px(-3.)))
+            .cursor_col_resize()
+            .hover(|d| d.bg(theme.primary.opacity(0.35)))
+            .on_drag(ResizeSidebar, |_, _, _, cx| cx.new(|_| NoGhost))
+            .on_drag_move(
+                cx.listener(move |this, e: &DragMoveEvent<ResizeSidebar>, window, cx| {
+                    let x = f32::from(e.event.position.x);
+                    let total = f32::from(window.viewport_size().width);
+                    let w = if right { total - x } else { x - RAIL_WIDTH };
+                    this.sidebar_drag_width = Some(w.clamp(SIDEBAR_MIN, SIDEBAR_MAX));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.commit_sidebar_width(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.commit_sidebar_width(cx)),
+            );
         div()
-            .w(px(SIDEBAR_WIDTH))
+            .relative()
+            .w(px(width))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
-            .border_r_1()
+            .when(!right, |d| d.border_r_1())
+            .when(right, |d| d.border_l_1())
             .border_color(theme.sidebar_border)
             .child(div().flex_1().min_h_0().child(body))
+            .child(handle)
     }
 
     /// Heading row of a sidebar section with room for icon actions on the right.
@@ -317,12 +399,23 @@ impl Workbench {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("clone-from-explorer")
+                            .small()
+                            .icon(Icon::new(IconName::CloudDownload))
+                            .label("Clone repository")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.scm_open_clone(window, cx)),
+                            ),
                     ),
                 )
                 .into_any_element();
         };
-        let mut rows = Vec::new();
-        self.tree_rows(&root, 0, &mut rows, cx);
+        let mut flat = Vec::new();
+        self.flatten_tree(&root, 0, &mut flat);
+        let row_count = flat.len();
+        self.tree_flat = flat;
         let prompt = self.view_fs_prompt(cx);
         let actions = div()
             .flex()
@@ -437,12 +530,33 @@ impl Workbench {
                     .id("file-tree")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
                     .px_2()
                     .pb_2()
-                    .children(rows)
+                    .child(
+                        uniform_list(
+                            "tree-rows",
+                            row_count,
+                            cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
+                                let rows: Vec<TreeRow> = this
+                                    .tree_flat
+                                    .get(range)
+                                    .map(<[TreeRow]>::to_vec)
+                                    .unwrap_or_default();
+                                rows.iter()
+                                    .map(|r| this.tree_row(r, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .size_full()
+                        .track_scroll(&self.tree_scroll),
+                    )
+                    // Dropping on empty space moves into the root folder.
+                    .on_drop(cx.listener({
+                        let root = root.clone();
+                        move |this, d: &DraggedPath, window, cx| {
+                            this.move_into(d.path.clone(), root.clone(), window, cx)
+                        }
+                    }))
                     // Right-click on empty space: the menu of the root folder.
                     .context_menu({
                         let target = self.menu_target(&root, true);
@@ -453,113 +567,172 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// Appends the visible rows for `dir` (and expanded subfolders) to `out`.
-    fn tree_rows(
-        &self,
-        dir: &Path,
-        depth: usize,
-        out: &mut Vec<AnyElement>,
-        cx: &mut Context<Self>,
-    ) {
-        let theme = cx.theme().clone();
+    /// The visible rows (expanded folders included), as plain data. Elements are only built
+    /// for the rows on screen (`tree_row`), so a big tree costs nothing per click.
+    fn flatten_tree(&self, dir: &Path, depth: usize, out: &mut Vec<TreeRow>) {
         let Some(entries) = self.tree_entries(dir) else {
             return;
         };
-        let active = self.tabs.get(self.active).map(|t| t.path.as_path());
         for e in entries {
-            let is_active = active == Some(e.path.as_path());
-            let is_selected = self.tree_selected.as_deref() == Some(e.path.as_path());
-            let open = e.is_dir && self.expanded.contains(&e.path);
-            let path = e.path.clone();
-            let is_dir = e.is_dir;
-            let menu_target = self.menu_target(&e.path, e.is_dir);
-            let me = cx.entity().downgrade();
-            let me_select = me.clone();
-            let select_path = e.path.clone();
-            let lead: AnyElement = if is_dir {
-                Icon::new(if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .with_size(Size::XSmall)
-                .text_color(theme.muted_foreground)
-                .into_any_element()
-            } else {
-                div().w(px(12.)).into_any_element()
-            };
-            let kind = if is_dir {
-                if open {
-                    IconName::FolderOpen
-                } else {
-                    IconName::Folder
-                }
-            } else {
-                file_icon(&e.name)
-            };
-            let kind_color = if is_dir {
-                theme.primary.opacity(0.85)
-            } else {
-                theme.muted_foreground
-            };
-            out.push(
-                div()
-                    .id(SharedString::from(e.path.to_string_lossy().into_owned()))
-                    .w_full()
-                    .h(px(ROW_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .pl(px(6. + depth as f32 * 14.))
-                    .pr_2()
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(is_active, |d| {
-                        d.bg(theme.list_active).text_color(theme.foreground)
-                    })
-                    .when(!is_active, |d| {
-                        d.text_color(theme.sidebar_foreground)
-                            .hover(|d| d.bg(theme.list_hover))
-                    })
-                    .when(is_selected && !is_active, |d| d.bg(theme.list_hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.tree_selected = Some(path.clone());
-                        if is_dir {
-                            this.toggle_dir(path.clone(), window, cx);
-                        } else {
-                            this.open_file(path.clone(), window, cx);
-                        }
-                    }))
-                    .child(lead)
-                    .child(
-                        Icon::new(kind)
-                            .with_size(Size::Small)
-                            .text_color(kind_color),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(e.name.clone()))
-                    // Right-click selects the row, then the menu opens.
-                    .capture_any_mouse_down(move |ev, _w, cx| {
-                        if ev.button == MouseButton::Right {
-                            let p = select_path.clone();
-                            me_select
-                                .update(cx, |this, cx| {
-                                    this.tree_selected = Some(p);
-                                    cx.notify();
-                                })
-                                .ok();
-                        }
-                    })
-                    .context_menu(move |menu, _w, _cx| {
-                        super::context_menu::build_menu(menu, &menu_target, &me)
-                    })
-                    .into_any_element(),
-            );
-            if open {
-                self.tree_rows(&e.path, depth + 1, out, cx);
+            out.push(TreeRow {
+                path: e.path.clone(),
+                name: e.name.clone(),
+                is_dir: e.is_dir,
+                depth,
+            });
+            if e.is_dir && self.expanded.contains(&e.path) {
+                self.flatten_tree(&e.path, depth + 1, out);
             }
         }
+    }
+
+    /// The element of one tree row.
+    fn tree_row(&self, e: &TreeRow, cx: &mut Context<Self>) -> AnyElement {
+        let depth = e.depth;
+        let theme = cx.theme();
+        let active = self.tabs.get(self.active).map(|t| t.path.as_path());
+        let is_active = active == Some(e.path.as_path());
+        let is_selected = self.tree_selected.as_deref() == Some(e.path.as_path());
+        let open = e.is_dir && self.expanded.contains(&e.path);
+        let path = e.path.clone();
+        let is_dir = e.is_dir;
+        let drag_path = e.path.clone();
+        let drag_name = e.name.clone();
+        let theme_drop = theme.list_active;
+        // Dropping on a file means "next to it": into its folder.
+        let drop_dir = if is_dir {
+            e.path.clone()
+        } else {
+            e.path.parent().map(Path::to_path_buf).unwrap_or_default()
+        };
+        let git_state = self.git.as_ref().and_then(|g| g.state_of(&e.path));
+        let git_dir_dirty = is_dir
+            && git_state.is_none()
+            && self
+                .git
+                .as_ref()
+                .is_some_and(|g| g.dir_has_changes(&e.path));
+        let git_color = git_state.map(|s| match s {
+            FileState::Modified => theme.warning,
+            FileState::Added | FileState::Untracked => theme.success,
+            FileState::Deleted | FileState::Conflicted => theme.danger,
+        });
+        let menu_target = self.menu_target(&e.path, e.is_dir);
+        let me = cx.entity().downgrade();
+        let me_select = me.clone();
+        let select_path = e.path.clone();
+        let lead: AnyElement = if is_dir {
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .with_size(Size::XSmall)
+            .text_color(theme.muted_foreground)
+            .into_any_element()
+        } else {
+            div().w(px(12.)).into_any_element()
+        };
+        let kind = if is_dir {
+            if open {
+                IconName::FolderOpen
+            } else {
+                IconName::Folder
+            }
+        } else {
+            file_icon(&e.name)
+        };
+        let kind_color = if is_dir {
+            theme.primary.opacity(0.85)
+        } else {
+            theme.muted_foreground
+        };
+        div()
+            .id(SharedString::from(e.path.to_string_lossy().into_owned()))
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .pl(px(6. + depth as f32 * 14.))
+            .pr_2()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .when(is_active, |d| {
+                d.bg(theme.list_active).text_color(theme.foreground)
+            })
+            .when(!is_active, |d| {
+                d.text_color(theme.sidebar_foreground)
+                    .hover(|d| d.bg(theme.list_hover))
+            })
+            .when(is_selected && !is_active, |d| d.bg(theme.list_hover))
+            .on_drag(DraggedPath { path: drag_path }, move |_, _, _, cx| {
+                cx.new(|_| DragGhost {
+                    name: drag_name.clone(),
+                })
+            })
+            .drag_over::<DraggedPath>(move |d, _, _, _| d.bg(theme_drop))
+            .on_drop(cx.listener(move |this, d: &DraggedPath, window, cx| {
+                this.move_into(d.path.clone(), drop_dir.clone(), window, cx)
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                this.tree_selected = Some(path.clone());
+                let double = ev.click_count() >= 2;
+                if is_dir {
+                    // The second click of a double click must not undo the first.
+                    if !double {
+                        this.toggle_dir(path.clone(), window, cx);
+                    }
+                } else if double {
+                    this.open_file(path.clone(), window, cx);
+                } else {
+                    this.open_preview(path.clone(), window, cx);
+                }
+            }))
+            .child(lead)
+            .child(
+                Icon::new(kind)
+                    .with_size(Size::Small)
+                    .text_color(kind_color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(git_color, |d, c| d.text_color(c))
+                    .child(e.name.clone()),
+            )
+            .children(
+                git_state
+                    .zip(git_color)
+                    .map(|(s, c)| div().flex_none().text_xs().text_color(c).child(s.letter())),
+            )
+            .children(git_dir_dirty.then(|| {
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(theme.warning.opacity(0.8))
+            }))
+            // Right-click selects the row, then the menu opens.
+            .capture_any_mouse_down(move |ev, _w, cx| {
+                if ev.button == MouseButton::Right {
+                    let p = select_path.clone();
+                    me_select
+                        .update(cx, |this, cx| {
+                            this.tree_selected = Some(p);
+                            cx.notify();
+                        })
+                        .ok();
+                }
+            })
+            .context_menu(move |menu, _w, _cx| {
+                super::context_menu::build_menu(menu, &menu_target, &me)
+            })
+            .into_any_element()
     }
 
     /// The window's own title bar (client-side decorations): app name and workspace on
@@ -771,6 +944,21 @@ impl Workbench {
                 .to_string();
             format!("{rel}  ·  {}", crate::workspace::language_name(&t.path))
         });
+        let branch = self.git.as_ref().map(|g| {
+            let mut s = format!("⎇ {}", g.branch);
+            if g.ahead > 0 {
+                s.push_str(&format!(" ↑{}", g.ahead));
+            }
+            if g.behind > 0 {
+                s.push_str(&format!(" ↓{}", g.behind));
+            }
+            match g.change_count() {
+                0 => {}
+                1 => s.push_str("  ·  1 change"),
+                n => s.push_str(&format!("  ·  {n} changes")),
+            }
+            s
+        });
         let item = |id: &'static str| {
             div()
                 .id(id)
@@ -817,6 +1005,7 @@ impl Workbench {
                 }
                 _ => None,
             })
+            .children(branch.map(|b| item("status-git").child(b)))
             .child(div().flex_1())
             .children(file.map(|f| div().px_2().truncate().child(f)))
     }

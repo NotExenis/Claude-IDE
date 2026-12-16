@@ -32,5 +32,5 @@ Working notes on where the project is going. Not a promise.
 ## Known limits
 
 - Cursor allows one login per machine (it keeps it in the system keyring), so one Cursor account.
-- Headless agents cannot ask for permission per call; a command allow-list replaces prompts.
+- Headless agents cannot ask for permission mid-run. The app asks after the turn (allow once / always / everything) and resumes the session; deleting is always asked. Cursor has no such flow.
 - Release binaries are large (~58 MB) mostly because of tree-sitter grammars and the GPU stack.

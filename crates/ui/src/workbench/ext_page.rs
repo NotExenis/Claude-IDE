@@ -238,6 +238,7 @@ impl Workbench {
     /// Applies the chosen theme (or the default if it is gone).
     pub(crate) fn apply_theme_choice(&mut self, cx: &mut Context<Self>) {
         let ui_font = self.settings.int("ui_font_size") as f32;
+        let light = self.settings.text("color_theme") == "light";
         let chosen = self.theme_choice.clone();
         let found = self
             .ext
@@ -250,10 +251,10 @@ impl Workbench {
                     crate::theme::apply_extension_theme(cx, &t.ext_id, &t.json, &t.name, ui_font)
                 {
                     self.ext_notice = format!("Theme “{}”: {e}", t.name);
-                    crate::theme::apply_default(cx, ui_font);
+                    crate::theme::apply_default(cx, ui_font, light);
                 }
             }
-            None => crate::theme::apply_default(cx, ui_font),
+            None => crate::theme::apply_default(cx, ui_font, light),
         }
         cx.refresh_windows();
     }
@@ -997,9 +998,6 @@ impl Workbench {
             );
         if let Some(review) = &self.ext_review {
             page = page.child(self.review_card(review, cx));
-        }
-        if !self.ext_notice.is_empty() {
-            page = page.child(widgets::banner(self.ext_notice.clone(), theme.info));
         }
         for p in &self.ext.problems {
             page = page.child(widgets::banner(p.clone(), theme.warning));

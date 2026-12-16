@@ -347,9 +347,6 @@ impl Workbench {
                 theme.info,
             ));
         }
-        if !self.notice.is_empty() {
-            page = page.child(widgets::banner(self.notice.clone(), theme.danger));
-        }
         let _ = window;
         div()
             .id("accounts-page")

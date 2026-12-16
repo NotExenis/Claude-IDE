@@ -1,4 +1,5 @@
 //! Provider-neutral events. The UI only ever sees these.
+use crate::permissions::Denial;
 use std::path::PathBuf;
 
 /// Utilization of one rate-limit window, as a fraction (0.0 to 1.0).
@@ -20,6 +21,64 @@ pub struct FileChange {
     pub original: Option<String>,
     /// Unified-diff style lines, each prefixed with ' ', '+' or '-'.
     pub diff: Vec<String>,
+    /// The same change split into its separate hunks (empty when the CLI gave no patch).
+    pub hunks: Vec<Hunk>,
+}
+
+/// One contiguous block of a change: its lines with context, prefixed ' ', '+' or '-'.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hunk {
+    pub lines: Vec<String>,
+}
+
+impl Hunk {
+    /// The block as it was before the change (context and removed lines).
+    pub fn old_lines(&self) -> Vec<&str> {
+        self.lines
+            .iter()
+            .filter(|l| !l.starts_with('+'))
+            .map(|l| l.get(1..).unwrap_or(""))
+            .collect()
+    }
+
+    /// The block as it is after the change (context and added lines).
+    pub fn new_lines(&self) -> Vec<&str> {
+        self.lines
+            .iter()
+            .filter(|l| !l.starts_with('-'))
+            .map(|l| l.get(1..).unwrap_or(""))
+            .collect()
+    }
+
+    /// Undoes just this hunk in `text` (the file as it is now): finds the block the change
+    /// produced and puts the old block back. Fails, leaving the text alone, if the block is
+    /// gone (the file changed since) or appears more than once (it cannot be told apart).
+    pub fn revert_in(&self, text: &str) -> Result<String, &'static str> {
+        let new = self.new_lines();
+        let old = self.old_lines();
+        if new.is_empty() {
+            return Err("This change has no lines to locate.");
+        }
+        let crlf = text.contains("\r\n");
+        let lines: Vec<&str> = text.split('\n').collect();
+        let matches: Vec<usize> = (0..lines.len().saturating_sub(new.len() - 1))
+            .filter(|&i| {
+                new.iter()
+                    .enumerate()
+                    .all(|(k, n)| lines[i + k].trim_end_matches('\r') == *n)
+            })
+            .collect();
+        let at = match matches.as_slice() {
+            [one] => *one,
+            [] => return Err("The file changed since, so this change cannot be found any more."),
+            _ => return Err("This change appears more than once, so it cannot be told apart."),
+        };
+        let eol = if crlf { "\r" } else { "" };
+        let mut out: Vec<String> = lines[..at].iter().map(|l| l.to_string()).collect();
+        out.extend(old.iter().map(|l| format!("{l}{eol}")));
+        out.extend(lines[at + new.len()..].iter().map(|l| l.to_string()));
+        Ok(out.join("\n"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +101,8 @@ pub enum AgentEvent {
         is_error: bool,
         change: Option<FileChange>,
     },
+    /// Calls the CLI refused because they were not allowed; sent just before `Done`.
+    Denied(Vec<Denial>),
     /// Terminal event: the turn finished.
     Done {
         text: String,
@@ -66,11 +127,49 @@ pub struct RunRequest {
     pub allow_edits: bool,
     /// Provider-specific model id; `None` uses the CLI's default. Claude ignores it.
     pub model: Option<String>,
-    /// Tool patterns the agent may use without asking (Claude `--allowedTools`).
+    /// Tool patterns the agent may use without asking (Claude `--allowedTools`). Rules that
+    /// would allow removals are dropped.
     pub allowed_tools: Vec<String>,
+    /// The user approved a removal for this turn: do not deny removal commands up front.
+    /// Only set together with an `allowed_tools` that holds no blanket shell permission.
+    pub allow_removals: bool,
     /// Let the agent run shell commands (Cursor `--force`; only with `allow_edits`).
     pub allow_shell: bool,
     /// Standing instructions for the agent (empty = none). Claude gets them as an extra
     /// system prompt; Cursor gets them in front of the first prompt of a new session.
     pub instructions: String,
+}
+
+#[cfg(test)]
+mod hunk_tests {
+    use super::Hunk;
+
+    fn hunk(lines: &[&str]) -> Hunk {
+        Hunk {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn reverts_one_hunk_and_keeps_the_rest() {
+        let h = hunk(&[" a", "-b", "+B", " c"]);
+        assert_eq!(h.old_lines(), ["a", "b", "c"]);
+        assert_eq!(h.new_lines(), ["a", "B", "c"]);
+        assert_eq!(h.revert_in("x\na\nB\nc\ny\n").unwrap(), "x\na\nb\nc\ny\n");
+        assert_eq!(h.revert_in("a\r\nB\r\nc\r\n").unwrap(), "a\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn refuses_when_the_block_is_gone_or_ambiguous() {
+        let h = hunk(&["-b", "+B"]);
+        assert!(h.revert_in("nothing here\n").is_err());
+        assert!(h.revert_in("B\nz\nB\n").is_err());
+        assert!(hunk(&["-gone"]).revert_in("x\n").is_err());
+    }
+
+    #[test]
+    fn reverts_an_added_block_to_nothing() {
+        let h = hunk(&["+new1", "+new2"]);
+        assert_eq!(h.revert_in("a\nnew1\nnew2\nb\n").unwrap(), "a\nb\n");
+    }
 }

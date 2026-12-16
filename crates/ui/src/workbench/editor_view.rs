@@ -1,6 +1,6 @@
 use super::files::file_name;
 use super::Workbench;
-use crate::widgets::{banner, empty_state, file_icon, icon_button};
+use crate::widgets::{empty_state, file_icon, icon_button};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Editor;
 use gpui_kit::component::Size;
@@ -30,6 +30,7 @@ impl Workbench {
             let active = i == self.active;
             let name = file_name(&t.path);
             let dirty = t.dirty;
+            let preview = t.preview;
             tabs = tabs.child(
                 div()
                     .id(("tab", i))
@@ -63,7 +64,14 @@ impl Workbench {
                         d.text_color(theme.muted_foreground)
                             .hover(|d| d.bg(theme.list_hover).text_color(theme.foreground))
                     })
-                    .on_click(cx.listener(move |this, _, _w, cx| this.activate_tab(i, cx)))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                        if ev.click_count() >= 2 {
+                            if let Some(t) = this.tabs.get_mut(i) {
+                                t.preview = false;
+                            }
+                        }
+                        this.activate_tab(i, cx)
+                    }))
                     .child(
                         Icon::new(file_icon(&name))
                             .with_size(Size::Small)
@@ -73,7 +81,7 @@ impl Workbench {
                                 theme.muted_foreground
                             }),
                     )
-                    .child(name)
+                    .child(div().when(preview, |d| d.italic()).child(name))
                     .child(
                         // A dirty tab shows a dot that turns into the close icon on hover.
                         div()
@@ -126,13 +134,6 @@ impl Workbench {
         let mut col = div().size_full().flex().flex_col();
         if !self.tabs.is_empty() {
             col = col.child(tabs);
-        }
-        if !self.editor_notice.is_empty() {
-            col = col.child(
-                div()
-                    .p_2()
-                    .child(banner(self.editor_notice.clone(), theme.danger)),
-            );
         }
         col.child(body)
     }

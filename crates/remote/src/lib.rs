@@ -12,6 +12,13 @@ mod mount;
 mod options;
 pub use files::{FileStamp, RemoteEntry, RemoteError, SearchHit, Session};
 
+/// Keeps `ssh` from flashing a console window on Windows (no effect elsewhere).
+pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
 /// A local `Path` that holds a remote (POSIX) path, as text with `/` separators.
 pub fn posix_path(p: &Path) -> String {
     files::posix(&p.to_string_lossy()).into_owned()
@@ -304,6 +311,7 @@ pub async fn check(target: &Target, control_dir: &Path) -> Check {
         .args(base_args(target, control_dir))
         .arg("true")
         .kill_on_drop(true);
+    quiet(&mut cmd);
     let out = tokio::time::timeout(Duration::from_secs(25), cmd.output()).await;
     match out {
         Err(_) => Check::Unreachable("timed out".into()),

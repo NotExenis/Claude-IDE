@@ -489,13 +489,8 @@ impl Workbench {
                             ),
                     ),
             );
-        if !self.hosts_notice.is_empty() {
-            let color = if self.hosts_notice.starts_with("Connecting") {
-                theme.info
-            } else {
-                theme.danger
-            };
-            page = page.child(widgets::banner(self.hosts_notice.clone(), color));
+        if self.hosts_notice.starts_with("Connecting") {
+            page = page.child(widgets::banner(self.hosts_notice.clone(), theme.info));
         }
         div()
             .id("hosts-page")

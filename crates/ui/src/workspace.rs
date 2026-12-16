@@ -127,6 +127,39 @@ pub fn collect_file_names(root: &Path, max_files: usize) -> Vec<String> {
     names
 }
 
+/// Files under `root` for quick open (folders the tree hides are skipped), sorted, at most
+/// `max`. The second value says the list was cut short.
+pub fn list_files(root: &Path, max: usize) -> (Vec<PathBuf>, bool) {
+    let f = filter();
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && !f.show_dotfiles {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if !f.hidden.contains(&name) {
+                    stack.push(e.path());
+                }
+            } else {
+                files.push(e.path());
+                if files.len() >= max {
+                    files.sort();
+                    return (files, true);
+                }
+            }
+        }
+    }
+    files.sort();
+    (files, false)
+}
+
 /// The text as it should be written: optionally without trailing spaces and tabs on each
 /// line, and ending in exactly one newline (the file's own style, `\n` or `\r\n`).
 pub fn prepare_for_save(text: &str, trim_trailing: bool, final_newline: bool) -> String {
@@ -254,6 +287,91 @@ pub struct SearchHit {
     pub text: String,
 }
 
+/// A planned change to one file from "replace in files".
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplacePlan {
+    pub path: PathBuf,
+    pub original: String,
+    pub updated: String,
+    pub count: usize,
+}
+
+/// Replaces every case-insensitive occurrence of `needle` in `text`. `None` when there is
+/// none, or when lowercasing would change the text's length (then offsets cannot be trusted,
+/// so the file is left alone).
+pub fn replace_in_text(text: &str, needle: &str, replacement: &str) -> Option<(String, usize)> {
+    let needle = needle.to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    if lower.len() != text.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut count) = (0, 0);
+    for (i, _) in lower.match_indices(&needle) {
+        out.push_str(&text[last..i]);
+        out.push_str(replacement);
+        last = i + needle.len();
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str(&text[last..]);
+    Some((out, count))
+}
+
+/// What "replace in files" would change under `root`: the text files (same rules as the
+/// search) that contain `query`, with their new content. Nothing is written.
+pub fn plan_replace(root: &Path, query: &str, replacement: &str) -> Vec<ReplacePlan> {
+    let hidden = filter().hidden;
+    let limit = SEARCH_FILE.load(std::sync::atomic::Ordering::Relaxed);
+    let mut plans = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let Ok(ft) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if !hidden.contains(&name) {
+                    stack.push(e.path());
+                }
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if !ft.is_file() || meta.len() > limit {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(e.path()) else {
+                continue;
+            };
+            if bytes.iter().take(8000).any(|b| *b == 0) {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if let Some((updated, count)) = replace_in_text(&text, query, replacement) {
+                plans.push(ReplacePlan {
+                    path: e.path(),
+                    original: text,
+                    updated,
+                    count,
+                });
+            }
+        }
+    }
+    plans.sort_by(|a, b| a.path.cmp(&b.path));
+    plans
+}
+
 /// Case-insensitive substring search over the text files under `root`.
 /// Skips ignored folders, symlinked folders, binaries and large files. Returns the
 /// hits (path, then line order) and whether the `max_hits` limit cut it short.
@@ -358,6 +476,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn replaces_case_insensitively_and_plans_without_writing() {
+        assert_eq!(
+            replace_in_text("Foo foo FOO bar", "foo", "x"),
+            Some(("x x x bar".to_string(), 3))
+        );
+        assert_eq!(replace_in_text("nothing", "foo", "x"), None);
+        assert_eq!(replace_in_text("abc", "", "x"), None);
+        assert_eq!(
+            replace_in_text("a.b a.b", "a.b", "[$0]"),
+            Some(("[$0] [$0]".to_string(), 2)),
+            "the replacement is literal text"
+        );
+        let d = tempdir("replace");
+        std::fs::create_dir_all(d.join("node_modules")).unwrap();
+        std::fs::write(d.join("a.txt"), "hello Hello").unwrap();
+        std::fs::write(d.join("b.txt"), "unrelated").unwrap();
+        std::fs::write(d.join("node_modules/c.txt"), "hello").unwrap();
+        std::fs::write(d.join("bin.dat"), b"hello\0\0").unwrap();
+        let plans = plan_replace(&d, "hello", "bye");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].path, d.join("a.txt"));
+        assert_eq!((plans[0].updated.as_str(), plans[0].count), ("bye bye", 2));
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "hello Hello"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lists_files_for_quick_open() {
+        let d = tempdir("listfiles");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("node_modules")).unwrap();
+        std::fs::write(d.join("src/b.rs"), "").unwrap();
+        std::fs::write(d.join("a.txt"), "").unwrap();
+        std::fs::write(d.join(".hidden"), "").unwrap();
+        std::fs::write(d.join("node_modules/x.js"), "").unwrap();
+        let (files, cut) = list_files(&d, 100);
+        assert!(!cut);
+        // Dotfiles follow the tree filter (shown by default); hidden folders never appear.
+        assert_eq!(
+            files,
+            vec![d.join(".hidden"), d.join("a.txt"), d.join("src/b.rs")]
+        );
+        assert!(list_files(&d, 1).1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

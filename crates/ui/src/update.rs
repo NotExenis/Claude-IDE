@@ -219,7 +219,8 @@ pub fn verify_signature(
     )
     .map_err(|e| e.to_string())?;
     let input = std::fs::File::open(message).map_err(|e| e.to_string())?;
-    let out = std::process::Command::new("ssh-keygen")
+    let mut keygen = std::process::Command::new("ssh-keygen");
+    let out = agents::quiet_std(&mut keygen)
         .args(["-Y", "verify", "-f"])
         .arg(&signers)
         .args(["-I", SIGNER, "-n", SIGNER, "-s"])
@@ -239,7 +240,8 @@ pub fn download(url: &str, dest: &Path) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("refusing a non-https download".into());
     }
-    let out = std::process::Command::new("curl")
+    let mut curl = std::process::Command::new("curl");
+    let out = agents::quiet_std(&mut curl)
         .args([
             "-fsSL",
             "--proto",
@@ -346,9 +348,10 @@ pub fn apply_update_with(
 /// Asks GitHub for the latest release of `repo` (one anonymous request via `curl`).
 pub async fn fetch_latest(repo: &str) -> Result<Release, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let mut curl = Command::new("curl");
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        Command::new("curl")
+        agents::quiet(&mut curl)
             .args([
                 "-fsSL",
                 "--max-time",

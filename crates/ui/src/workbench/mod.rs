@@ -11,22 +11,29 @@ use store::{Account, Chat, Db, Message as ChatMessage, UsageRecord};
 
 mod accounts;
 mod chat;
+mod chat_log;
 mod chat_view;
 mod context_menu;
 mod editor_view;
 mod ext_page;
 mod files;
 mod fs_ops;
+mod gutter;
 mod hosts;
 mod models;
 mod palette;
 mod remote_ai;
 mod remote_dialog;
+mod scm;
+mod scm_ops;
+mod scm_view;
 mod search;
 mod settings_view;
 mod sidebar_view;
 mod skills;
 mod terminal_view;
+mod toast;
+mod watch;
 
 actions!(
     workbench,
@@ -50,6 +57,8 @@ actions!(
         ShowFiles,
         ShowChats,
         FindInFiles,
+        QuickOpen,
+        CloneRepository,
         NewFile,
         NewFolder,
         RenameEntry,
@@ -77,12 +86,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(sc!("w"), CloseTab, Some("Workbench")),
         KeyBinding::new(sc!("shift-p"), TogglePalette, Some("Workbench")),
         KeyBinding::new(sc!("shift-f"), FindInFiles, Some("Workbench")),
+        KeyBinding::new(sc!("p"), QuickOpen, Some("Workbench")),
         KeyBinding::new(sc!("`"), ToggleTerminal, Some("Workbench")),
         // Inside the terminal these keys belong to the shell, not to the app.
         KeyBinding::new("ctrl-w", NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-s", NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-o", NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-shift-f", NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-p", NoAction, Some("Terminal")),
         KeyBinding::new("tab", NoAction, Some("Terminal")),
         KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
     ]);
@@ -103,6 +114,7 @@ pub enum SidebarMode {
     Files,
     Chats,
     Search,
+    Git,
 }
 
 #[derive(Clone, PartialEq)]
@@ -141,8 +153,24 @@ pub struct ChangeRow {
     /// Content before the first change; `None` if the agent created the file.
     pub original: Option<String>,
     pub diff: Vec<String>,
+    /// The separate hunks of the changes, each of which can be undone alone.
+    pub hunks: Vec<(agents::Hunk, bool)>,
     pub show_diff: bool,
     pub reverted: bool,
+}
+
+/// Editor options that come from the settings (see `Workbench::configure_editor`).
+#[derive(Clone, PartialEq)]
+pub struct EditorConfig {
+    pub tab_size: usize,
+    pub hard_tabs: bool,
+    pub wrap: bool,
+    pub numbers: bool,
+    pub guides: bool,
+    pub whitespace: bool,
+    pub folding: bool,
+    pub close: bool,
+    pub smart: bool,
 }
 
 /// An open file.
@@ -150,16 +178,42 @@ pub struct Tab {
     pub path: PathBuf,
     pub editor: Entity<gpui_kit::component::input::EditorState>,
     pub dirty: bool,
+    /// Number of lines when the file was opened, and the editor options applied to it
+    /// (these depend on the size, see `Workbench::editor_config`).
+    pub lines: usize,
+    pub applied: EditorConfig,
+    /// A preview tab (single click in the tree): the next preview replaces it, until it is
+    /// edited or opened for real (double click).
+    pub preview: bool,
     /// Counts edits, so a delayed auto-save can tell whether the tab changed meanwhile.
     pub edit_gen: u64,
     /// A save of this tab is in flight (a second one must wait for it).
     pub saving: bool,
     /// Remote files: size+mtime when opened or last saved, to detect outside changes.
     pub stamp: Option<remote::FileStamp>,
+    /// Local files: size and modified time last seen on disk, to notice outside changes.
+    pub disk: Option<(std::time::SystemTime, u64)>,
+    /// Git change markers shown in the gutter, and what they were computed from.
+    pub marks: gutter::SharedMarks,
+    pub gutter_key: Option<gutter::GutterKey>,
     pub _sub: Subscription,
 }
 
 /// The turn currently streaming. Dropping it cancels the CLI process.
+/// Refused tool calls waiting for the user's answer.
+pub struct PendingApproval {
+    pub chat_id: i64,
+    pub account: Account,
+    pub denials: Vec<agents::Denial>,
+}
+
+/// Permission the user gave for the next turn only.
+#[derive(Default)]
+pub struct Grants {
+    pub rules: Vec<String>,
+    pub removals: bool,
+}
+
 pub struct ActiveRun {
     pub chat_id: i64,
     pub account: Account,
@@ -168,6 +222,8 @@ pub struct ActiveRun {
     /// Working directory the CLI session ran in (sessions are tied to it).
     pub cwd: PathBuf,
     pub tools: Vec<ToolCard>,
+    /// Calls the CLI refused during this turn.
+    pub denied: Vec<agents::Denial>,
     pub _task: Task<()>,
 }
 
@@ -190,8 +246,15 @@ pub struct Workbench {
     pub(crate) search_input: Entity<InputState>,
     pub(crate) selected: Option<i64>,
     pub(crate) run: Option<ActiveRun>,
+    /// Commands the agent was refused; the chat asks the user what to do with them.
+    pub(crate) approval: Option<PendingApproval>,
+    /// What the user just allowed, applied to the next turn only.
+    pub(crate) grants: Grants,
     pub(crate) notice: String,
     pub(crate) chat_scroll: ScrollHandle,
+    /// The message list view, shown cached (see `chat_log.rs`), and what it last showed.
+    pub(crate) chat_log: Entity<chat_log::ChatLog>,
+    pub(crate) chat_log_sig: u64,
     pub(crate) allow_edits: bool,
     /// Changes from the latest agent turn, and the chat they belong to.
     pub(crate) changes: Vec<ChangeRow>,
@@ -200,6 +263,66 @@ pub struct Workbench {
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) tree: HashMap<PathBuf, Vec<Entry>>,
     pub(crate) expanded: HashSet<PathBuf>,
+    /// A background look for changes on disk is running.
+    pub(crate) tree_polling: bool,
+    /// The file the latest single click in the tree wants to preview. Older requests that
+    /// finish reading after a newer one are dropped, so clicking quickly through many files
+    /// only creates an editor for the last.
+    pub(crate) preview_request: Option<PathBuf>,
+    /// When the latest preview click happened (clicks in quick succession are debounced).
+    pub(crate) last_preview_at: Option<std::time::Instant>,
+    /// The rows the file tree currently shows, and its scroll position.
+    pub(crate) tree_flat: Vec<sidebar_view::TreeRow>,
+    pub(crate) tree_scroll: UniformListScrollHandle,
+    /// How many of the newest messages the chat shows (older ones load on request).
+    pub(crate) chat_visible: usize,
+    /// Git state of the open local folder (branch, changed files).
+    pub(crate) git: Option<crate::git::GitStatus>,
+    pub(crate) git_polling: bool,
+    pub(crate) scm_input: Entity<TextareaState>,
+    pub(crate) scm_busy: bool,
+    /// What the Source Control panel lists besides the changes (reloaded while it is open).
+    pub(crate) scm_branches: Vec<crate::git::Branch>,
+    pub(crate) scm_remotes: Vec<crate::git::Remote>,
+    pub(crate) scm_stashes: Vec<crate::git::Stash>,
+    pub(crate) scm_history: Vec<crate::git::Commit>,
+    pub(crate) scm_open: scm_ops::ScmOpen,
+    /// An inline form (new branch, add remote, ...) and its two text boxes.
+    pub(crate) scm_prompt: Option<scm_ops::ScmPrompt>,
+    pub(crate) scm_prompt_a: Entity<InputState>,
+    pub(crate) scm_prompt_b: Entity<InputState>,
+    /// Something destructive waiting for a yes.
+    pub(crate) scm_confirm: Option<scm_ops::ScmConfirm>,
+    /// The next commit replaces the last one.
+    pub(crate) scm_amend: bool,
+    /// The Push button found no remote: after one is added, push straight away.
+    pub(crate) scm_push_after_add: bool,
+    /// A remote to check once the running operation finished (after adding or editing it).
+    pub(crate) scm_check_after: Option<String>,
+    /// What the last check of each remote found (`None` while checking).
+    pub(crate) scm_remote_checks:
+        std::collections::HashMap<String, Option<crate::git::RemoteCheck>>,
+    /// A clone is running (or waiting for a login in the terminal): where it will land.
+    pub(crate) cloning: bool,
+    pub(crate) pending_clone: Option<PathBuf>,
+    /// The merge message was already put in the message box for this merge.
+    pub(crate) scm_merge_prefilled: bool,
+    /// A diff to load again once the running operation is done (after staging a hunk).
+    pub(crate) scm_reshow: Option<(String, bool, bool)>,
+    /// Files attached to the next chat message (relative to the open folder).
+    pub(crate) attachments: Vec<String>,
+    /// Claude is drafting a commit message.
+    pub(crate) scm_ai_busy: bool,
+    pub(crate) scm_diff: Option<scm::ScmDiff>,
+    /// Plain (non-error) message shown as a pop-up.
+    pub(crate) info_notice: String,
+    pub(crate) tick_count: u32,
+    /// Quick open: the files offered (the palette shows these instead of commands).
+    pub(crate) palette_files: Option<Vec<PathBuf>>,
+    /// When each pop-up message first showed (for the auto-dismiss).
+    pub(crate) toast_since: Vec<(toast::ToastKind, String, std::time::Instant)>,
+    /// Side bar width while its edge is being dragged (saved on release).
+    pub(crate) sidebar_drag_width: Option<f32>,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
     /// A dirty tab whose close was requested once; a second request discards it.
@@ -219,6 +342,13 @@ pub struct Workbench {
     pub(crate) search_files_input: Entity<InputState>,
     pub(crate) search_hits: Vec<crate::workspace::SearchHit>,
     pub(crate) search_note: String,
+    pub(crate) replace_input: Entity<InputState>,
+    /// A replace waiting for the user's confirmation.
+    pub(crate) replace_plan: Option<Vec<crate::workspace::ReplacePlan>>,
+    /// The search text and replacement the plan was made for.
+    pub(crate) replace_key: (String, String),
+    /// The last replace that was applied, so it can be undone.
+    pub(crate) replace_undo: Option<Vec<crate::workspace::ReplacePlan>>,
     pub(crate) search_running: bool,
     /// Line to jump to once a file finishes opening.
     pub(crate) pending_jump: Option<(PathBuf, usize)>,
@@ -356,17 +486,39 @@ impl Workbench {
                 .submit_on_enter(true)
                 .placeholder("Message…   Enter to send, Shift+Enter for a new line")
         });
+        let scm_prompt_a = cx.new(|cx| InputState::new(window, cx));
+        let scm_prompt_b = cx.new(|cx| InputState::new(window, cx));
+        let scm_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("Commit message")
+        });
+        let chat_scroll = ScrollHandle::new();
+        let chat_log = {
+            let wb = cx.entity().downgrade();
+            let scroll = chat_scroll.clone();
+            cx.new(|_| chat_log::ChatLog::new(wb, scroll))
+        };
         let layout = cx.new(|_| Default::default());
         let term_layout = cx.new(|_| Default::default());
         let fs_input = cx.new(|cx| InputState::new(window, cx));
         let search_files_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search in files…  Enter"));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
         cx.subscribe_in(&fs_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.confirm_fs(window, cx);
             }
         })
         .detach();
+        for input in [&scm_prompt_a, &scm_prompt_b] {
+            cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.scm_submit_prompt(window, cx);
+                }
+            })
+            .detach();
+        }
         cx.subscribe_in(
             &search_files_input,
             window,
@@ -498,14 +650,53 @@ impl Workbench {
             search_input,
             selected: None,
             run: None,
+            approval: None,
+            grants: Grants::default(),
             notice: String::new(),
-            chat_scroll: ScrollHandle::new(),
+            chat_scroll,
+            chat_log,
+            chat_log_sig: 0,
             allow_edits,
             changes: Vec::new(),
             changes_chat: None,
             workspace: None,
             tree: HashMap::new(),
             expanded: HashSet::new(),
+            tree_polling: false,
+            preview_request: None,
+            last_preview_at: None,
+            tree_flat: Vec::new(),
+            tree_scroll: UniformListScrollHandle::new(),
+            chat_visible: chat::CHAT_WINDOW,
+            git: None,
+            git_polling: false,
+            scm_input,
+            scm_busy: false,
+            scm_branches: Vec::new(),
+            scm_remotes: Vec::new(),
+            scm_stashes: Vec::new(),
+            scm_history: Vec::new(),
+            scm_open: Default::default(),
+            scm_prompt: None,
+            scm_prompt_a,
+            scm_prompt_b,
+            scm_confirm: None,
+            scm_amend: false,
+            scm_push_after_add: false,
+            scm_check_after: None,
+            scm_remote_checks: Default::default(),
+            cloning: false,
+            pending_clone: None,
+            scm_merge_prefilled: false,
+            scm_reshow: None,
+            attachments: Vec::new(),
+            scm_ai_busy: false,
+            scm_diff: None,
+            info_notice: String::new(),
+            tick_count: 0,
+            palette_files: None,
+            toast_since: Vec::new(),
+            sidebar_drag_width: None,
             tabs: Vec::new(),
             active: 0,
             pending_close: None,
@@ -519,6 +710,10 @@ impl Workbench {
             search_files_input,
             search_hits: Vec::new(),
             search_note: String::new(),
+            replace_input,
+            replace_plan: None,
+            replace_key: Default::default(),
+            replace_undo: None,
             search_running: false,
             pending_jump: None,
             settings,
@@ -609,7 +804,81 @@ impl Workbench {
             }
         })
         .detach();
+        // New files from a `git pull`, a build or another tool show up without a manual refresh.
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2000))
+                .await;
+            if this
+                .update_in(cx, |this, window, cx| this.tick(window, cx))
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1000))
+                .await;
+            if this.update(cx, |this, cx| this.expire_toasts(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
         this.sync_all_skills(window, cx);
+        // Developer aid: `CLAUDE_IDE_CHAT=<id>` opens that chat at startup.
+        #[cfg(debug_assertions)] // developer aid: compiled out of release builds
+        if let Some(id) = std::env::var("CLAUDE_IDE_CHAT")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            this.select_chat(id, window, cx);
+            this.show_chat = true;
+        }
+        // Developer aid: `CLAUDE_IDE_SIDEBAR=git` (or `clone`) starts with the Source Control panel open.
+        #[cfg(debug_assertions)] // developer aid: compiled out of release builds
+        match std::env::var("CLAUDE_IDE_SIDEBAR").as_deref() {
+            Ok("git") => this.show_source_control(window, cx),
+            Ok("clone") => this.scm_open_clone(window, cx),
+            _ => {}
+        }
+        // Developer aid: `CLAUDE_IDE_OPEN_DIR=/folder` opens its files one by one (like clicking
+        // through the tree), for timing with `CLAUDE_IDE_PROFILE=1`.
+        #[cfg(debug_assertions)] // developer aid: compiled out of release builds
+        if let Ok(dir) = std::env::var("CLAUDE_IDE_OPEN_DIR") {
+            let (mut files, _) = crate::workspace::list_files(std::path::Path::new(&dir), 400);
+            files.retain(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("rs" | "toml" | "md" | "json" | "lock" | "txt")
+                )
+            });
+            files.truncate(60);
+            eprintln!("[perf] series: {} files", files.len());
+            cx.spawn_in(window, async move |this, cx| {
+                for f in files {
+                    let ms = std::env::var("CLAUDE_IDE_OPEN_INTERVAL_MS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(400);
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(ms))
+                        .await;
+                    eprintln!("[perf] opening {}", f.display());
+                    if this
+                        .update_in(cx, |this, window, cx| {
+                            // Like a single click in the tree (a preview).
+                            this.open_preview(f, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // Developer aid: `CLAUDE_IDE_OPEN=/path/to/file` opens a file at startup.
         #[cfg(debug_assertions)] // developer aid: compiled out of release builds
         if let Ok(spec) = std::env::var("CLAUDE_IDE_OPEN") {
@@ -728,6 +997,23 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _t = crate::perf::timer("render (whole workbench)", 4);
+        self.sync_chat_log(cx);
+        #[cfg(debug_assertions)]
+        if std::env::var_os("CLAUDE_IDE_PROFILE").is_some() {
+            // Time from this render to the start of the next frame: layout, paint and present.
+            let t0 = std::time::Instant::now();
+            let min_ms: u128 = std::env::var("CLAUDE_IDE_FRAME_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30);
+            window.on_next_frame(move |_, _| {
+                let ms = t0.elapsed().as_millis();
+                if ms >= min_ms {
+                    eprintln!("[perf] frame after render took {ms} ms");
+                }
+            });
+        }
         let terminal_open = self.show_terminal && self.terminal.is_some();
         let has_editor = self.workspace.is_some() || !self.tabs.is_empty() || terminal_open;
         let show_chat = self.show_chat || !has_editor;
@@ -779,6 +1065,17 @@ impl Render for Workbench {
             }
         };
 
+        let sidebar_right = self.sidebar_on_right();
+        let rail = self.view_rail(cx);
+        let _s = crate::perf::timer("view_sidebar", 3);
+        let sidebar = self.view_sidebar(window, cx);
+        drop(_s);
+        let main_pane = div().flex_1().min_w_0().h_full().child(main);
+        let (first, second) = if sidebar_right {
+            (main_pane.into_any_element(), sidebar.into_any_element())
+        } else {
+            (sidebar.into_any_element(), main_pane.into_any_element())
+        };
         div()
             .id("workbench")
             .key_context("Workbench")
@@ -844,6 +1141,14 @@ impl Render for Workbench {
             .on_action(
                 cx.listener(|this, _: &FindInFiles, window, cx| this.focus_search(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &QuickOpen, window, cx| this.open_quick_open(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CloneRepository, window, cx| {
+                    this.scm_open_clone(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &NewFile, window, cx| {
                 this.begin_fs(FsKind::NewFile, window, cx)
             }))
@@ -868,15 +1173,16 @@ impl Render for Workbench {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.view_rail(cx))
-                    .child(self.view_sidebar(window, cx))
-                    .child(div().flex_1().min_w_0().h_full().child(main)),
+                    .child(rail)
+                    .child(first)
+                    .child(second),
             )
             .children(
                 self.settings
                     .bool("show_status_bar")
                     .then(|| self.view_statusbar(window, cx)),
             )
+            .children(self.view_toasts(cx))
             .children(self.view_palette(window, cx))
             .children(self.view_model_picker(window, cx))
             .children(self.view_remote_dialog(window, cx))

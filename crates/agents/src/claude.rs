@@ -1,7 +1,7 @@
 //! Claude Code CLI helpers. Each account is an isolated `CLAUDE_CONFIG_DIR`.
 //! We only launch the CLI; credential files are never read.
 use crate::backend::{AgentBackend, Run};
-use crate::event::{AgentEvent, FileChange, RunRequest, Usage};
+use crate::event::{AgentEvent, FileChange, Hunk, RunRequest, Usage};
 use crate::process::spawn_cli;
 use serde_json::Value;
 use std::path::Path;
@@ -19,12 +19,11 @@ pub enum Error {
 /// when the CLI exits.
 pub async fn login(dir: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(dir)?;
-    let status = Command::new(crate::exe::program("claude"))
-        .args(["auth", "login"])
+    let mut cmd = Command::new(crate::exe::program("claude"));
+    cmd.args(["auth", "login"])
         .env("CLAUDE_CONFIG_DIR", dir)
-        .kill_on_drop(true)
-        .status()
-        .await?;
+        .kill_on_drop(true);
+    let status = crate::exe::quiet(&mut cmd).status().await?;
     if status.success() {
         Ok(())
     } else {
@@ -34,11 +33,10 @@ pub async fn login(dir: &Path) -> Result<(), Error> {
 
 /// Whether the account dir currently holds a signed-in session.
 pub async fn is_logged_in(dir: &Path) -> Result<bool, Error> {
-    let out = Command::new(crate::exe::program("claude"))
-        .args(["auth", "status", "--json"])
-        .env("CLAUDE_CONFIG_DIR", dir)
-        .output()
-        .await?;
+    let mut cmd = Command::new(crate::exe::program("claude"));
+    cmd.args(["auth", "status", "--json"])
+        .env("CLAUDE_CONFIG_DIR", dir);
+    let out = crate::exe::quiet(&mut cmd).output().await?;
     Ok(parse_logged_in(&String::from_utf8_lossy(&out.stdout)))
 }
 
@@ -90,14 +88,14 @@ pub fn parse_usage_text(text: &str) -> UsageReport {
 
 /// Asks the CLI for the account's current usage (`claude -p /usage`; costs no tokens).
 pub async fn fetch_usage(dir: &Path) -> Result<UsageReport, Error> {
+    let mut cmd = Command::new(crate::exe::program("claude"));
+    cmd.args(["-p", "/usage", "--output-format", "text"])
+        .env("CLAUDE_CONFIG_DIR", dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        Command::new(crate::exe::program("claude"))
-            .args(["-p", "/usage", "--output-format", "text"])
-            .env("CLAUDE_CONFIG_DIR", dir)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        crate::exe::quiet(&mut cmd).output(),
     )
     .await
     .map_err(|_| Error::Spawn(std::io::Error::other("timed out")))??;
@@ -108,6 +106,48 @@ pub async fn fetch_usage(dir: &Path) -> Result<UsageReport, Error> {
         )));
     }
     Ok(report)
+}
+
+/// One plain question and answer: no tools, no saved session, run outside any project so
+/// nothing but `prompt` is sent. Used for small helpers such as writing a commit message.
+pub async fn complete(dir: &Path, prompt: String) -> Result<String, Error> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = Command::new(crate::exe::program("claude"));
+    cmd.args([
+        "-p",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--tools",
+        "",
+    ])
+    .env("CLAUDE_CONFIG_DIR", dir)
+    .current_dir(std::env::temp_dir())
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    let mut child = crate::exe::quiet(&mut cmd).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(prompt.as_bytes()).await?;
+    }
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| Error::Spawn(std::io::Error::other("timed out")))??;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && !text.is_empty() {
+        Ok(text)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(Error::Spawn(std::io::Error::other(if err.is_empty() {
+            "the assistant gave no answer".to_string()
+        } else {
+            err
+        })))
+    }
 }
 
 /// Runs prompts through `claude -p` with stream-json output.
@@ -136,9 +176,19 @@ impl AgentBackend for ClaudeBackend {
                 req.instructions.trim()
             ));
         }
-        if !req.allowed_tools.is_empty() {
+        if !req.allow_removals {
+            // Removals are always asked about, even when every other command is allowed.
+            cmd.arg("--disallowedTools")
+                .args(crate::permissions::removal_rules());
+        }
+        let allowed: Vec<&String> = req
+            .allowed_tools
+            .iter()
+            .filter(|t| req.allow_removals || !crate::permissions::is_removal_rule(t))
+            .collect();
+        if !allowed.is_empty() {
             // Variadic flag: keep it last so nothing else is read as a tool.
-            cmd.arg("--allowedTools").args(&req.allowed_tools);
+            cmd.arg("--allowedTools").args(allowed);
         }
         if let Some(cwd) = &req.cwd {
             cmd.current_dir(cwd);
@@ -221,12 +271,20 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
             }
             results
         }
-        Some("result") => vec![AgentEvent::Done {
-            text: str_of(&v["result"]).unwrap_or_default(),
-            is_error: v["is_error"].as_bool().unwrap_or(false),
-            session_id: str_of(&v["session_id"]),
-            cost_usd: v["total_cost_usd"].as_f64(),
-        }],
+        Some("result") => {
+            let mut out = Vec::new();
+            let denied = crate::permissions::parse_denials(&v);
+            if !denied.is_empty() {
+                out.push(AgentEvent::Denied(denied));
+            }
+            out.push(AgentEvent::Done {
+                text: str_of(&v["result"]).unwrap_or_default(),
+                is_error: v["is_error"].as_bool().unwrap_or(false),
+                session_id: str_of(&v["session_id"]),
+                cost_usd: v["total_cost_usd"].as_f64(),
+            });
+            out
+        }
         _ => vec![],
     }
 }
@@ -272,10 +330,30 @@ fn file_change(r: &Value) -> Option<FileChange> {
             .map(|l| format!("+{l}"))
             .collect();
     }
+    let mut hunks: Vec<Hunk> = r["structuredPatch"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| Hunk {
+            lines: h["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(str::to_owned))
+                .collect(),
+        })
+        .filter(|h| !h.lines.is_empty())
+        .collect();
+    if hunks.is_empty() && original.is_none() && !diff.is_empty() {
+        hunks.push(Hunk {
+            lines: diff.clone(),
+        });
+    }
     Some(FileChange {
         path: path.into(),
         original,
         diff,
+        hunks,
     })
 }
 

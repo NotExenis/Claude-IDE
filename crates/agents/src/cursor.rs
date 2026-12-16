@@ -268,11 +268,29 @@ fn file_change(r: &Value) -> Option<FileChange> {
             .map(|l| format!("+{l}"))
             .collect();
     }
+    let hunks = hunks_of(r["diffString"].as_str().unwrap_or(""));
     Some(FileChange {
         path: path.into(),
         original,
         diff,
+        hunks,
     })
+}
+
+/// Splits a unified diff at its `@@` headers into hunks.
+fn hunks_of(diff: &str) -> Vec<crate::event::Hunk> {
+    let mut hunks: Vec<crate::event::Hunk> = Vec::new();
+    for l in diff.lines().skip_while(|l| !l.starts_with("@@")) {
+        if l.starts_with("@@") {
+            hunks.push(crate::event::Hunk { lines: Vec::new() });
+        } else if !l.starts_with('\\') {
+            if let Some(h) = hunks.last_mut() {
+                h.lines.push(l.to_owned());
+            }
+        }
+    }
+    hunks.retain(|h| !h.lines.is_empty());
+    hunks
 }
 
 /// Keeps the hunk lines of a unified diff, dropping the file and `@@` headers.

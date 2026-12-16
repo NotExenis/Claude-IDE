@@ -13,6 +13,7 @@ async fn turn(dir: &str, prompt: &str, resume: Option<String>) -> Option<String>
             allow_edits: false,
             model: None,
             allowed_tools: Vec::new(),
+            allow_removals: false,
             allow_shell: false,
             instructions: String::new(),
         })
@@ -24,7 +25,10 @@ async fn turn(dir: &str, prompt: &str, resume: Option<String>) -> Option<String>
             AgentEvent::TextDelta(t) => print!("{t}"),
             AgentEvent::Done { is_error, .. } => println!("\n[done error={is_error}]"),
             AgentEvent::Error(e) => println!("\n[error] {e}"),
-            AgentEvent::Usage(_) | AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } => {}
+            AgentEvent::Usage(_)
+            | AgentEvent::Denied(_)
+            | AgentEvent::ToolUse { .. }
+            | AgentEvent::ToolResult { .. } => {}
         }
     }
     session

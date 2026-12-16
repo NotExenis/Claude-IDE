@@ -662,9 +662,6 @@ impl Workbench {
                     ),
             );
         }
-        if !self.skills_notice.is_empty() {
-            page = page.child(widgets::banner(self.skills_notice.clone(), theme.warning));
-        }
         div()
             .id("skills-page")
             .size_full()

@@ -4,6 +4,7 @@ use super::{SidebarMode, Workbench};
 use crate::bridge;
 use crate::workspace;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::*;
 use gpui_kit::*;
@@ -86,6 +87,198 @@ impl Workbench {
             .ok();
         })
         .detach();
+    }
+
+    /// Step one of "replace all": work out what would change and ask before touching files.
+    pub(crate) fn begin_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_files_input.read(cx).value().trim().to_string();
+        let replacement = self.replace_input.read(cx).value().to_string();
+        let Some(root) = self.search_scope.clone().or_else(|| self.workspace.clone()) else {
+            return;
+        };
+        let key = (query.clone(), replacement.clone());
+        if self.remote.is_some() {
+            self.search_note = "Replace works on local folders.".into();
+            cx.notify();
+            return;
+        }
+        if query.is_empty() {
+            self.search_note = "Type what to search for first.".into();
+            cx.notify();
+            return;
+        }
+        self.search_note = "Looking for matches…".into();
+        self.replace_plan = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let plans = bridge::run(async move {
+                tokio::task::spawn_blocking(move || {
+                    workspace::plan_replace(&root, &query, &replacement)
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            this.update(cx, |this, cx| {
+                if plans.is_empty() {
+                    this.search_note = "Nothing to replace.".into();
+                } else if let Some(p) = plans
+                    .iter()
+                    .find(|p| this.tabs.iter().any(|t| t.dirty && t.path == p.path))
+                {
+                    this.search_note = format!(
+                        "Save or close “{}” first: it has unsaved edits.",
+                        file_name(&p.path)
+                    );
+                } else {
+                    let n: usize = plans.iter().map(|p| p.count).sum();
+                    this.search_note = format!(
+                        "Replace {n} matches in {} files? You can undo it right after.",
+                        plans.len()
+                    );
+                    this.replace_key = key;
+                    this.replace_plan = Some(plans);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Step two: write the planned files, but only those still exactly as planned.
+    pub(crate) fn apply_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plans) = self.replace_plan.take() else {
+            return;
+        };
+        let now = (
+            self.search_files_input.read(cx).value().trim().to_string(),
+            self.replace_input.read(cx).value().to_string(),
+        );
+        if now != self.replace_key {
+            self.search_note =
+                "The search or replacement text changed. Press Replace all… again.".into();
+            cx.notify();
+            return;
+        }
+        if plans
+            .iter()
+            .any(|p| self.tabs.iter().any(|t| t.dirty && t.path == p.path))
+        {
+            self.search_note = "A file got unsaved edits meanwhile. Save it and try again.".into();
+            cx.notify();
+            return;
+        }
+        self.write_plans(plans, false, window, cx);
+    }
+
+    /// Puts the files of the last replace back, if they were not changed since.
+    pub(crate) fn undo_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(plans) = self.replace_undo.take() {
+            self.write_plans(plans, true, window, cx);
+        }
+    }
+
+    fn write_plans(
+        &mut self,
+        plans: Vec<workspace::ReplacePlan>,
+        undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_note = if undo { "Undoing…" } else { "Replacing…" }.into();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let (done, skipped) = bridge::run(async move {
+                tokio::task::spawn_blocking(move || {
+                    let (mut done, mut skipped) = (Vec::new(), 0usize);
+                    for p in plans {
+                        // Only touch a file that is still exactly what was planned from.
+                        let (expect, write) = if undo {
+                            (&p.updated, &p.original)
+                        } else {
+                            (&p.original, &p.updated)
+                        };
+                        match std::fs::read_to_string(&p.path) {
+                            Ok(cur) if cur == *expect => {
+                                let ok = std::fs::write(&p.path, write).is_ok();
+                                if ok {
+                                    done.push(p);
+                                } else {
+                                    skipped += 1;
+                                }
+                            }
+                            _ => skipped += 1,
+                        }
+                    }
+                    (done, skipped)
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            this.update_in(cx, |this, window, cx| {
+                let n: usize = done.iter().map(|p| p.count).sum();
+                let verb = if undo { "Restored" } else { "Replaced" };
+                this.search_note = format!("{verb} {n} matches in {} files.", done.len());
+                if skipped > 0 {
+                    this.search_note.push_str(&format!(
+                        " Skipped {skipped} that changed or could not be written."
+                    ));
+                }
+                for p in &done {
+                    this.refresh_after_disk_change(&p.path, window, cx);
+                }
+                this.replace_undo = (!undo && !done.is_empty()).then_some(done);
+                this.search_hits.clear();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn replace_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut row = div().flex().flex_wrap().gap_1p5();
+        if self.replace_plan.is_some() {
+            row = row
+                .child(
+                    Button::new("replace-go")
+                        .primary()
+                        .xsmall()
+                        .label("Replace")
+                        .on_click(cx.listener(|this, _, w, cx| this.apply_replace(w, cx))),
+                )
+                .child(
+                    Button::new("replace-cancel")
+                        .xsmall()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.replace_plan = None;
+                            this.search_note.clear();
+                            cx.notify();
+                        })),
+                );
+        } else {
+            row = row.child(
+                Button::new("replace-all")
+                    .xsmall()
+                    .label("Replace all…")
+                    .tooltip("Shows what would change and asks before writing")
+                    .on_click(cx.listener(|this, _, w, cx| this.begin_replace(w, cx))),
+            );
+        }
+        if self.replace_undo.is_some() && self.replace_plan.is_none() {
+            row = row.child(
+                Button::new("replace-undo")
+                    .xsmall()
+                    .label("Undo last replace")
+                    .on_click(cx.listener(|this, _, w, cx| this.undo_replace(w, cx))),
+            );
+        }
+        row
     }
 
     pub(crate) fn sidebar_search(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -196,6 +389,8 @@ impl Workbench {
                     ),
                 ),
             )
+            .child(Input::new(&self.replace_input))
+            .child(self.replace_buttons(cx))
             .child(
                 div()
                     .text_xs()

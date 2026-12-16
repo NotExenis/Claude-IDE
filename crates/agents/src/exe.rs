@@ -35,6 +35,25 @@ fn in_dir(dir: &Path, name: &str, exts: &[String]) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Windows flag that stops a console window from opening for a child process.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Keeps a spawned CLI from flashing a console window on Windows (the app has no console of
+/// its own). Does nothing elsewhere.
+pub fn quiet(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// `quiet` for `std::process::Command`.
+pub fn quiet_std(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(cmd, CREATE_NO_WINDOW);
+    cmd
+}
+
 /// What to pass to `Command::new`: the full path if found, else the bare name.
 pub fn program(name: &str) -> PathBuf {
     find_program(name).unwrap_or_else(|| PathBuf::from(name))

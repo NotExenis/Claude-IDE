@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 const THEME_JSON: &str = include_str!("../assets/theme.json");
 const THEME_NAME: &str = "Claude IDE Dark";
+const LIGHT_THEME_NAME: &str = "Claude IDE Light";
 
 pub fn install(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
@@ -31,9 +32,11 @@ pub fn install(cx: &mut App) {
     theme.shadow = false;
 }
 
-/// Applies the app's own theme again (after another theme was active).
-pub fn apply_default(cx: &mut App, ui_font: f32) {
-    let config = ThemeRegistry::global(cx).themes().get(THEME_NAME).cloned();
+/// Applies the app's own theme again (after another theme was active): the light one when
+/// `light`, else the dark one.
+pub fn apply_default(cx: &mut App, ui_font: f32, light: bool) {
+    let name = if light { LIGHT_THEME_NAME } else { THEME_NAME };
+    let config = ThemeRegistry::global(cx).themes().get(name).cloned();
     if let Some(config) = config {
         Theme::global_mut(cx).apply_config(&Rc::new((*config).clone()));
     }
@@ -90,6 +93,24 @@ fn set_metrics(cx: &mut App, ui_font: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn light_and_dark_define_the_same_things() {
+        let v: serde_json::Value = serde_json::from_str(THEME_JSON).unwrap();
+        let themes = v["themes"].as_array().unwrap();
+        let find = |name: &str| themes.iter().find(|t| t["name"] == name).unwrap();
+        let (dark, light) = (find(THEME_NAME), find(LIGHT_THEME_NAME));
+        assert_eq!(dark["mode"], "dark");
+        assert_eq!(light["mode"], "light");
+        let keys = |t: &serde_json::Value, part: &str| -> Vec<String> {
+            t[part].as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(keys(dark, "colors"), keys(light, "colors"));
+        assert_eq!(
+            keys(&dark["highlight"], "syntax"),
+            keys(&light["highlight"], "syntax")
+        );
+    }
 
     #[core::prelude::v1::test]
     fn theme_names_get_the_extension_prefix() {

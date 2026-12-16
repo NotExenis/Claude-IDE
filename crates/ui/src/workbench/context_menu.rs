@@ -109,6 +109,13 @@ pub(crate) fn build_menu(
             .separator();
     }
     if !t.is_root {
+        menu = menu.item(item(
+            "Send to Chat",
+            IconName::MessageSquare,
+            |w, p, _, cx| w.attach_path(p, cx),
+        ));
+    }
+    if !t.is_root {
         menu = menu
             .item(item("Copy Path", IconName::Link, |w, p, _, cx| {
                 w.copy_path(p, false, cx)

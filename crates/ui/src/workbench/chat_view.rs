@@ -1,10 +1,11 @@
+use super::chat::Approval;
+use super::fs_ops::DraggedPath;
 use super::{Status, Workbench};
 use crate::usage::{self, Severity};
 use crate::widgets::{banner, chip, empty_state, icon_button};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Textarea;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::Size;
 use gpui_kit::component::*;
 use gpui_kit::*;
@@ -23,91 +24,6 @@ impl Workbench {
             .as_ref()
             .filter(|r| Some(r.chat_id) == self.current);
 
-        // ---- message log ----
-        let show_tools = self.settings.bool("show_tool_calls");
-        let chat_font = px(self.settings.int("chat_font_size") as f32);
-        let mut log = div()
-            .text_size(chat_font)
-            .id("chat-log")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.chat_scroll)
-            .flex()
-            .flex_col()
-            .gap_5()
-            .px_4()
-            .py_5();
-        for m in &self.messages {
-            match m.role {
-                Role::Note => {
-                    log = log.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(div().flex_1().h(px(1.)).bg(theme.border))
-                            .child(m.content.clone())
-                            .child(div().flex_1().h(px(1.)).bg(theme.border)),
-                    );
-                }
-                Role::Tool if !show_tools => {}
-                Role::Tool => log = log.child(tool_line(&m.content, None, &theme)),
-                Role::User | Role::Assistant => {
-                    let assistant = m.role == Role::Assistant;
-                    let who = if assistant {
-                        m.account_name
-                            .clone()
-                            .unwrap_or_else(|| "removed account".into())
-                    } else {
-                        "You".into()
-                    };
-                    let content = m.content.clone();
-                    let body: AnyElement = if assistant {
-                        TextView::markdown(ElementId::from(("msg", m.id as usize)), content.clone())
-                            .selectable(true)
-                            .into_any_element()
-                    } else {
-                        div().child(content.clone()).into_any_element()
-                    };
-                    log = log.child(bubble(
-                        m.id as usize,
-                        who,
-                        body,
-                        Some(content),
-                        assistant,
-                        &theme,
-                        cx,
-                    ));
-                }
-            }
-        }
-        if let Some(run) = streaming {
-            for t in run.tools.iter().filter(|_| show_tools) {
-                log = log.child(tool_line(&t.summary, Some(t.ok), &theme));
-            }
-            let body: AnyElement = if run.buf.is_empty() {
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child("Thinking…")
-                    .into_any_element()
-            } else {
-                TextView::markdown(ElementId::from(("stream", 0usize)), run.buf.clone())
-                    .into_any_element()
-            };
-            log = log.child(bubble(
-                usize::MAX,
-                run.account.name.clone(),
-                body,
-                None,
-                true,
-                &theme,
-                cx,
-            ));
-        }
         let center: AnyElement = if self.messages.is_empty() && streaming.is_none() {
             let hint = if self.accounts.is_empty() {
                 "Add an account from the rail on the left to begin."
@@ -116,7 +32,11 @@ impl Workbench {
             };
             empty_state(IconName::Sparkles, "Start a conversation", hint, &theme).into_any_element()
         } else {
-            log.into_any_element()
+            // The log is its own view, reused as-is until something it shows changes.
+            self.chat_log
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_h_0())
+                .into_any_element()
         };
 
         // ---- header ----
@@ -216,7 +136,42 @@ impl Workbench {
                 .tooltip("Send (Enter)")
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
+        let attach_chips = (!self.attachments.is_empty()).then(|| {
+            let mut row = div().flex().flex_wrap().gap_1p5();
+            for (i, a) in self.attachments.iter().enumerate() {
+                let name = a.clone();
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .h(px(24.))
+                        .pl_2()
+                        .pr_0p5()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .child(Icon::new(IconName::Paperclip).with_size(Size::XSmall))
+                        .child(div().max_w(px(220.)).truncate().child(a.clone()))
+                        .child(
+                            icon_button(("attach-x", i), IconName::X, "Remove").on_click(
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.attachments.retain(|x| *x != name);
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+            }
+            row
+        });
+        let active_file = self.tabs.get(self.active).map(|t| t.path.clone());
+        let theme_drop = theme.primary;
         let composer = div()
+            .id("composer")
+            .drag_over::<DraggedPath>(move |d, _, _, _| d.border_color(theme_drop))
+            .on_drop(cx.listener(|this, d: &DraggedPath, _w, cx| this.attach_path(&d.path, cx)))
             .flex()
             .flex_col()
             .gap_1()
@@ -225,6 +180,7 @@ impl Workbench {
             .border_1()
             .border_color(theme.input)
             .bg(theme.secondary)
+            .children(attach_chips)
             .child(
                 Textarea::new(&self.chat_input)
                     .appearance(false)
@@ -235,6 +191,15 @@ impl Workbench {
                     .flex()
                     .items_end()
                     .gap_2()
+                    .child(
+                        icon_button("attach-file", IconName::Paperclip, "Attach the open file")
+                            .disabled(active_file.is_none())
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                if let Some(p) = &active_file {
+                                    this.attach_path(p, cx);
+                                }
+                            })),
+                    )
                     .child(div().flex_1().min_w_0().child(picker))
                     .children(usage_label.map(|l| {
                         div()
@@ -248,8 +213,8 @@ impl Workbench {
             );
 
         let mut foot = div().flex().flex_col().gap_2().px_4().pb_3();
-        if !self.notice.is_empty() {
-            foot = foot.child(banner(self.notice.clone(), theme.danger));
+        if let Some(a) = self.approval_bar(cx) {
+            foot = foot.child(a);
         }
         if let Some(p) = self.changes_panel(cx) {
             foot = foot.child(p);
@@ -274,6 +239,102 @@ impl Workbench {
             .child(header)
             .child(center)
             .child(foot)
+    }
+
+    /// Asks what to do with commands the agent was refused.
+    fn approval_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self
+            .approval
+            .as_ref()
+            .filter(|p| Some(p.chat_id) == self.current && self.run.is_none())?;
+        let theme = cx.theme().clone();
+        let mut lines = div().flex().flex_col().gap_0p5();
+        for d in p.denials.iter().take(3) {
+            let what = if d.detail.is_empty() {
+                d.tool.clone()
+            } else {
+                d.detail.chars().take(160).collect()
+            };
+            let mark = if d.is_removal() { "Deletes: " } else { "" };
+            lines = lines.child(
+                div()
+                    .text_xs()
+                    .font_family("monospace")
+                    .child(format!("{mark}{what}")),
+            );
+        }
+        if p.denials.len() > 3 {
+            lines = lines.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("and {} more", p.denials.len() - 3)),
+            );
+        }
+        let any_removal = p.denials.iter().any(|d| d.is_removal());
+        let can_remember = p
+            .denials
+            .iter()
+            .any(|d| !d.is_removal() && d.lasting_rule().is_some());
+        let mut buttons = div().flex().flex_wrap().gap_1p5().child(
+            Button::new("appr-once")
+                .primary()
+                .xsmall()
+                .label("Allow once")
+                .on_click(
+                    cx.listener(|this, _, w, cx| this.answer_approval(Approval::Once, w, cx)),
+                ),
+        );
+        if can_remember {
+            buttons = buttons.child(
+                Button::new("appr-always")
+                    .xsmall()
+                    .label("Always allow this")
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.answer_approval(Approval::Always, w, cx)),
+                    ),
+            );
+        }
+        buttons = buttons
+            .child(
+                Button::new("appr-all")
+                    .xsmall()
+                    .label("Allow everything")
+                    .tooltip("Run any command without asking. Deleting is still asked every time.")
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.answer_approval(Approval::Everything, w, cx)
+                    })),
+            )
+            .child(
+                Button::new("appr-deny")
+                    .danger()
+                    .xsmall()
+                    .label("Deny")
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.answer_approval(Approval::Deny, w, cx)),
+                    ),
+            );
+        let color = if any_removal {
+            theme.danger
+        } else {
+            theme.warning
+        };
+        Some(
+            banner(
+                if any_removal {
+                    "Claude wants to delete something. Allow it?"
+                } else {
+                    "Claude needs your OK to run:"
+                },
+                color,
+            )
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(lines)
+            .child(buttons)
+            .into_any_element(),
+        )
     }
 
     /// Offered when the last message has no reply: re-run it on another account.
@@ -481,13 +542,47 @@ impl Workbench {
                     .bg(theme.background)
                     .font_family(theme.mono_font_family.clone())
                     .text_xs();
-                for l in c.diff.iter().take(400) {
-                    let color = match l.chars().next() {
-                        Some('+') => theme.success,
-                        Some('-') => theme.danger,
-                        _ => theme.muted_foreground,
-                    };
-                    lines = lines.child(div().text_color(color).child(l.clone()));
+                let line_color = |l: &str| match l.chars().next() {
+                    Some('+') => theme.success,
+                    Some('-') => theme.danger,
+                    _ => theme.muted_foreground,
+                };
+                if c.hunks.len() > 1 && !c.reverted {
+                    for (hi, (h, done)) in c.hunks.iter().enumerate() {
+                        let head = div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Change {} of {}", hi + 1, c.hunks.len()))
+                            .child(if *done {
+                                div().child("reverted").into_any_element()
+                            } else {
+                                Button::new(("rev-hunk", i * 1000 + hi))
+                                    .xsmall()
+                                    .ghost()
+                                    .danger()
+                                    .label("Revert this change")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.revert_hunk(i, hi, window, cx)
+                                    }))
+                                    .into_any_element()
+                            });
+                        lines = lines.child(head);
+                        for l in h.lines.iter().take(120) {
+                            let color = if *done {
+                                theme.muted_foreground
+                            } else {
+                                line_color(l)
+                            };
+                            lines = lines.child(div().text_color(color).child(l.clone()));
+                        }
+                    }
+                } else {
+                    for l in c.diff.iter().take(400) {
+                        lines = lines.child(div().text_color(line_color(l)).child(l.clone()));
+                    }
                 }
                 col = col.child(lines);
             }
@@ -497,7 +592,7 @@ impl Workbench {
 }
 
 /// One compact chip for a tool call. `state` is `Some(None)` while it runs.
-fn tool_line(summary: &str, state: Option<Option<bool>>, theme: &Theme) -> AnyElement {
+pub(super) fn tool_line(summary: &str, state: Option<Option<bool>>, theme: &Theme) -> AnyElement {
     let (icon, color) = match state {
         Some(None) => (IconName::LoaderCircle, theme.muted_foreground),
         Some(Some(false)) => (IconName::X, theme.danger),
@@ -520,95 +615,6 @@ fn tool_line(summary: &str, state: Option<Option<bool>>, theme: &Theme) -> AnyEl
                 .text_color(theme.muted_foreground)
                 .child(Icon::new(icon).with_size(Size::XSmall).text_color(color))
                 .child(div().min_w_0().truncate().child(summary.to_string())),
-        )
-        .into_any_element()
-}
-
-/// One chat message. Replies are flat with an avatar; your messages are a
-/// right-aligned bubble.
-fn bubble(
-    id: usize,
-    who: String,
-    body: AnyElement,
-    copy: Option<String>,
-    assistant: bool,
-    theme: &Theme,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    if !assistant {
-        return div()
-            .w_full()
-            .flex()
-            .justify_end()
-            .child(
-                div()
-                    .max_w(relative(0.88))
-                    .px_3()
-                    .py_2()
-                    .rounded_xl()
-                    .bg(theme.primary.opacity(0.14))
-                    .border_1()
-                    .border_color(theme.primary.opacity(0.28))
-                    .child(body),
-            )
-            .into_any_element();
-    }
-    let group = SharedString::from(format!("msg-{id}"));
-    let initial = who
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default();
-    let mut header = div().flex().items_center().h(px(24.)).child(
-        div()
-            .flex_1()
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .child(who),
-    );
-    if let Some(text) = copy {
-        header = header.child(
-            div()
-                .invisible()
-                .group_hover(group.clone(), |s| s.visible())
-                .child(
-                    icon_button(("copy", id), IconName::Copy, "Copy reply")
-                        .xsmall()
-                        .on_click(cx.listener(move |_, _, _w, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        })),
-                ),
-        );
-    }
-    div()
-        .group(group)
-        .w_full()
-        .flex()
-        .items_start()
-        .gap_3()
-        .child(
-            div()
-                .flex_none()
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(theme.primary.opacity(0.18))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.primary)
-                .child(initial),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(header)
-                .child(body),
         )
         .into_any_element()
 }

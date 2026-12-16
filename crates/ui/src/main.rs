@@ -6,6 +6,8 @@ mod brand;
 mod bridge;
 mod export;
 mod ext_completions;
+mod git;
+mod perf;
 mod provider;
 mod settings;
 mod terminal_keys;

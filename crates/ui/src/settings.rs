@@ -134,7 +134,7 @@ pub const DEFS: &[Def] = &[
     b("show_status_bar", "General", "Show the status bar", "The thin bar at the bottom with account health and file info.", true),
     b("confirm_delete", "General", "Ask before moving files to the trash", "Local files only. Deleting on a server always asks.", true),
     // ---- Editor ----
-    b("soft_wrap", "Editor", "Soft wrap", "Wrap long lines instead of scrolling sideways.", false),
+    b("soft_wrap", "Editor", "Soft wrap", "Wrap long lines instead of scrolling sideways. Not used on files over 2,000 lines (it would freeze the editor).", false),
     b("line_numbers", "Editor", "Line numbers", "Show the line number gutter.", true),
     n("tab_size", "Editor", "Tab size", "Columns per indent level.", 4, 1, 8, 1, "columns"),
     b("insert_spaces", "Editor", "Indent with spaces", "Insert spaces when you press Tab. Turn off to insert tab characters.", true),
@@ -180,6 +180,17 @@ pub const DEFS: &[Def] = &[
             options: &[("folders_first", "Folders first"), ("mixed", "Mixed")],
         },
     },
+    Def {
+        key: "sidebar_side",
+        category: "Explorer",
+        title: "Side bar position",
+        desc: "Which side of the window the file tree and chat list sit on.",
+        kind: Kind::Choice {
+            default: "left",
+            options: &[("left", "Left"), ("right", "Right")],
+        },
+    },
+    n("sidebar_width", "Explorer", "Side bar width", "Width of the file tree. You can also drag its edge.", 256, 180, 640, 8, "px"),
     // ---- Search ----
     n("search_max_results", "Search", "Most results", "Project search stops after this many matches.", 300, 50, 5000, 50, "matches"),
     n("search_max_file_kb", "Search", "Largest file searched", "Bigger files are skipped by project search.", 1024, 64, 8192, 64, "KB"),
@@ -209,9 +220,20 @@ pub const DEFS: &[Def] = &[
     },
     b("terminal_copy_on_select", "Terminal", "Copy on select", "Selecting text in the terminal copies it to the clipboard.", false),
     // ---- Chat and agent ----
+    Def {
+        key: "color_theme",
+        category: "General",
+        title: "Color theme",
+        desc: "The app's own look. A theme from an extension, if you picked one, takes over.",
+        kind: Kind::Choice {
+            default: "dark",
+            options: &[("dark", "Dark"), ("light", "Light")],
+        },
+    },
     n("chat_font_size", "Chat and agent", "Chat font size", "Text size of the conversation.", 14, 11, 22, 1, "px"),
     b("show_tool_calls", "Chat and agent", "Show tool calls", "List the files the agent read and the commands it ran in the conversation.", true),
     b("allow_edits", "Chat and agent", "Agent may edit files", "Lets the agent create and change files in the open folder. Same as the toggle in the title bar.", true),
+    b("agent_allow_all", "Chat and agent", "Allow all commands", "Claude runs any command, and uses the web, without asking. Deleting files and folders is still always asked about, every time.", false),
     b("cursor_shell", "Chat and agent", "Cursor may run shell commands", "Passes --force to Cursor, which then runs any command it chooses without asking. Off by default.", false),
     Def {
         key: "agent_instructions",
@@ -298,7 +320,7 @@ impl Settings {
             .flatten()
             .map(|t| {
                 t.lines()
-                    .filter(|l| validate_tool(l).is_ok())
+                    .filter(|l| validate_tool(l).is_ok() && !agents::is_removal_rule(l))
                     .map(str::to_owned)
                     .collect()
             })
@@ -359,6 +381,9 @@ impl Settings {
     pub fn add_tool(&mut self, pattern: &str) -> Result<(), String> {
         let p = pattern.trim();
         validate_tool(p).map_err(str::to_owned)?;
+        if agents::is_removal_rule(p) {
+            return Err("Commands that delete things are always asked about, so they cannot be allowed in advance.".into());
+        }
         if !self.allowed_tools.iter().any(|t| t == p) {
             self.allowed_tools.push(p.to_owned());
         }

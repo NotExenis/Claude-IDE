@@ -21,7 +21,107 @@ pub(crate) fn validate_name(name: &str) -> Result<(), &'static str> {
     }
 }
 
+/// What is being dragged in the file tree.
+#[derive(Clone)]
+pub(crate) struct DraggedPath {
+    pub path: std::path::PathBuf,
+}
+
+/// The small label that follows the pointer while dragging.
+pub(crate) struct DragGhost {
+    pub name: String,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_sm()
+            .text_color(theme.foreground)
+            .child(self.name.clone())
+    }
+}
+
+/// Where `from` ends up when dropped into the folder `dir`, or why it cannot go there.
+/// `None` means nothing to do (already in that folder).
+pub(crate) fn move_destination(
+    root: &Path,
+    from: &Path,
+    dir: &Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if from == root || !from.starts_with(root) || !dir.starts_with(root) {
+        return Err("Files can only be moved inside the open folder.".into());
+    }
+    if dir.starts_with(from) {
+        return Err("A folder cannot be moved into itself.".into());
+    }
+    if from.parent() == Some(dir) {
+        return Ok(None);
+    }
+    let Some(name) = from.file_name() else {
+        return Err("That cannot be moved.".into());
+    };
+    Ok(Some(dir.join(name)))
+}
+
 impl Workbench {
+    /// Moves a file or folder into `dir` (drag and drop in the tree). Never overwrites.
+    pub(crate) fn move_into(
+        &mut self,
+        from: std::path::PathBuf,
+        dir: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let to = match move_destination(&root, &from, &dir) {
+            Ok(Some(to)) => to,
+            Ok(None) => return,
+            Err(e) => {
+                self.editor_notice = e;
+                cx.notify();
+                return;
+            }
+        };
+        let source_dir = from.parent().map(Path::to_path_buf);
+        let (f, t) = (from.clone(), to.clone());
+        let remote = self.remote.clone();
+        self.run_fs_op(
+            window,
+            cx,
+            async move {
+                if let Some(r) = remote {
+                    return r
+                        .rename(&f.to_string_lossy(), &t.to_string_lossy())
+                        .await
+                        .map_err(|e| format!("Could not move: {e}"));
+                }
+                if tokio::fs::try_exists(&t).await.unwrap_or(false) {
+                    return Err(format!("“{}” already exists there.", file_name(&t)));
+                }
+                tokio::fs::rename(&f, &t)
+                    .await
+                    .map_err(|e| format!("Could not move: {e}"))
+            },
+            move |this, window, cx| {
+                this.retarget_paths(&from, &to);
+                this.tree_selected = Some(to.clone());
+                this.expanded.insert(dir.clone());
+                for d in source_dir.into_iter().chain([dir]) {
+                    this.load_dir(d, window, cx);
+                }
+            },
+        );
+    }
+
     /// After `from` moved to `to`: open tabs and expanded folders follow it.
     pub(crate) fn retarget_paths(&mut self, from: &Path, to: &Path) {
         for t in &mut self.tabs {
@@ -335,7 +435,25 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_name;
+    use super::{move_destination, validate_name};
+    use std::path::Path;
+
+    #[core::prelude::v1::test]
+    fn moves_stay_inside_the_folder_and_never_into_themselves() {
+        let root = Path::new("/w");
+        let mv = |f: &str, d: &str| move_destination(root, Path::new(f), Path::new(d));
+        assert_eq!(
+            mv("/w/a.txt", "/w/src").unwrap(),
+            Some("/w/src/a.txt".into())
+        );
+        assert_eq!(mv("/w/src/a.txt", "/w").unwrap(), Some("/w/a.txt".into()));
+        assert_eq!(mv("/w/a.txt", "/w").unwrap(), None);
+        assert!(mv("/w/src", "/w/src/deep").is_err());
+        assert!(mv("/w/src", "/w/src").is_err());
+        assert!(mv("/w", "/w/src").is_err());
+        assert!(mv("/w/a.txt", "/elsewhere").is_err());
+        assert!(mv("/other/a.txt", "/w").is_err());
+    }
 
     #[core::prelude::v1::test]
     fn names_are_validated() {

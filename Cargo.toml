@@ -9,6 +9,12 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 publish = false
 
+# Dev builds: our own crates stay quick to rebuild, but every dependency (gpui, the editor,
+# tree-sitter, the markdown renderer) is optimized. Unoptimized, they made every frame 10-50x
+# slower, which is most of what "the IDE lags" meant when running with `cargo run`.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 strip = true

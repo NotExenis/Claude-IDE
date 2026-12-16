@@ -218,6 +218,7 @@ impl Session {
                 c
             }
         };
+        crate::quiet(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

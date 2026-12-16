@@ -1,5 +1,5 @@
 //! Workspace, file tree, tabs and saving.
-use super::{Screen, SidebarMode, Tab, Workbench};
+use super::{EditorConfig, Screen, SidebarMode, Tab, Workbench};
 use crate::bridge;
 use crate::workspace::{self, Entry};
 use gpui_kit::component::input::{EditorState, InputEvent, Position, TabSize};
@@ -12,8 +12,24 @@ pub(crate) fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Word wrap is never used on files longer than this (it lays out the whole file at once:
+/// about 1 s at 3,000 lines and 10 s at 30,000 in tests).
+const WRAP_MAX_LINES: usize = 2_000;
+/// Above this many lines folding, indent guides and whitespace marks are switched off too.
+const HUGE_FILE_LINES: usize = 20_000;
+
+/// What a file of `lines` lines may use: (word wrap, folding/guides/whitespace marks).
+pub(crate) fn size_limits(lines: usize) -> (bool, bool) {
+    (lines <= WRAP_MAX_LINES, lines <= HUGE_FILE_LINES)
+}
+
+/// Preview clicks closer together than this count as clicking through a list.
+const RAPID_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(350);
+/// How long a rapid click waits before its editor is built (a newer click cancels it).
+const RAPID_CLICK_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Reads a text file locally or from the connected server, with its stamp (remote only).
-async fn read_text(
+pub(super) async fn read_text(
     remote: Option<std::sync::Arc<remote::Session>>,
     path: &Path,
 ) -> Result<(String, Option<remote::FileStamp>), String> {
@@ -87,6 +103,8 @@ impl Workbench {
         self.workspace = Some(dir.clone());
         self.sidebar = SidebarMode::Files;
         self.load_dir(dir, window, cx);
+        self.git = None;
+        self.poll_git(window, cx);
         cx.notify();
     }
 
@@ -258,6 +276,67 @@ impl Workbench {
         }
     }
 
+    /// Looks for changes on disk in the folders the tree shows and updates it only when one
+    /// differs. Local folders only (a remote listing costs a round trip).
+    pub(crate) fn poll_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_some() || self.tree_polling || !window.is_window_active() {
+            return;
+        }
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let mut dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        if !dirs.contains(&root) {
+            dirs.push(root);
+        }
+        let known: Vec<(PathBuf, Vec<Entry>)> = dirs
+            .into_iter()
+            .filter_map(|d| self.tree.get(&d).map(|e| (d, e.clone())))
+            .collect();
+        if known.is_empty() {
+            return;
+        }
+        self.tree_polling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let changed = bridge::run(async move {
+                tokio::task::spawn_blocking(move || {
+                    known
+                        .into_iter()
+                        .filter_map(|(dir, old)| match workspace::read_dir(&dir) {
+                            Ok(now) if now != old => Some((dir, Some(now))),
+                            Err(_) if !dir.exists() => Some((dir, None)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.tree_polling = false;
+                if changed.is_empty() {
+                    return;
+                }
+                for (dir, now) in changed {
+                    match now {
+                        Some(entries) => {
+                            this.tree.insert(dir, entries);
+                        }
+                        None => {
+                            this.tree.remove(&dir);
+                            this.expanded.remove(&dir);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Whether a tree path is a folder (looked up in the listing for remote paths).
     pub(crate) fn path_is_dir(&self, p: &Path) -> bool {
         if self.remote.is_none() {
@@ -341,7 +420,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Opening for real cancels a preview that is still being read.
+        self.preview_request = None;
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.tabs[i].preview = false;
             self.activate_tab(i, cx);
             if let Some(line) = line {
                 self.jump_to(i, line, window, cx);
@@ -357,11 +439,61 @@ impl Workbench {
                 .await
                 .and_then(|r| r);
             this.update_in(cx, |this, window, cx| match res {
-                Ok((text, stamp)) => this.add_tab(path, text, stamp, window, cx),
+                Ok((text, stamp)) => this.add_tab(path, text, stamp, false, window, cx),
                 Err(e) => {
                     this.flag_if_lost(&e);
                     this.editor_notice = format!("{}: {e}", file_name(&path));
                     cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Single click in the tree: shows the file in the preview tab, replacing the previous
+    /// preview. If clicks come faster than files are read, only the last one gets an editor.
+    pub(crate) fn open_preview(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.preview_request = None;
+            self.activate_tab(i, cx);
+            return;
+        }
+        self.preview_request = Some(path.clone());
+        self.editor_notice.clear();
+        // The first click of a burst opens at once; clicks right after another one wait a
+        // moment, so clicking through a list builds an editor only for where you stop.
+        let rapid = self
+            .last_preview_at
+            .is_some_and(|t| t.elapsed() < RAPID_CLICK_WINDOW);
+        self.last_preview_at = Some(std::time::Instant::now());
+        let remote = self.remote.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let p = path.clone();
+            let res = bridge::run(async move { read_text(remote, &p).await })
+                .await
+                .and_then(|r| r);
+            if rapid {
+                cx.background_executor().timer(RAPID_CLICK_DELAY).await;
+            }
+            this.update_in(cx, |this, window, cx| {
+                // A newer click (or a real open) has taken over: do not build this editor.
+                if this.preview_request.as_ref() != Some(&path) {
+                    return;
+                }
+                this.preview_request = None;
+                match res {
+                    Ok((text, stamp)) => this.add_tab(path, text, stamp, true, window, cx),
+                    Err(e) => {
+                        this.flag_if_lost(&e);
+                        this.editor_notice = format!("{}: {e}", file_name(&path));
+                        cx.notify();
+                    }
                 }
             })
             .ok();
@@ -374,17 +506,47 @@ impl Workbench {
         path: PathBuf,
         text: String,
         stamp: Option<remote::FileStamp>,
+        preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.iter().any(|t| t.path == path) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
+            // Already open: opening for real keeps it for good.
+            if !preview {
+                t.preview = false;
+                cx.notify();
+            }
             return;
         }
+        let _t = crate::perf::timer("add_tab", 1);
         let lang = workspace::language_name(&path);
         let editor = cx.new(|cx| EditorState::new(window, cx).language(lang).searchable(true));
+        // Configure the empty editor first: changing wrapping or folding after the text is in
+        // makes the editor lay the whole document out again.
+        let lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let config = self.editor_config(lines);
+        let _p = crate::perf::timer("  configure_editor", 1);
+        self.configure_editor(&editor, None, &config, window, cx);
+        drop(_p);
+        if self.settings.bool("soft_wrap") && !config.wrap {
+            self.info_notice = format!(
+                "“{}” has {lines} lines, so word wrap is off for it to keep it fast.",
+                file_name(&path)
+            );
+        }
+        let _p = crate::perf::timer("  set_value", 1);
         editor.update(cx, |s, cx| s.set_value(text, window, cx));
-        self.configure_editor(&editor, window, cx);
+        drop(_p);
+        let _p = crate::perf::timer("  install_completions", 1);
         self.install_completions(&editor, &path, cx);
+        drop(_p);
+        let marks = super::gutter::SharedMarks::default();
+        editor.update(cx, |s, cx| {
+            s.create_line_decorations_collection(
+                std::rc::Rc::new(super::gutter::GitMarks(marks.clone())),
+                cx,
+            );
+        });
         let id = editor.entity_id();
         // `set_value` emits no Change, so only real edits mark the tab dirty.
         let sub =
@@ -397,6 +559,8 @@ impl Workbench {
                         if let Some(t) = this.tabs.iter_mut().find(|t| t.editor.entity_id() == id) {
                             t.edit_gen += 1;
                             pending = Some((t.path.clone(), t.edit_gen));
+                            // Editing a preview keeps it.
+                            t.preview = false;
                             if !t.dirty {
                                 t.dirty = true;
                                 cx.notify();
@@ -419,16 +583,37 @@ impl Workbench {
                     }
                 },
             );
-        self.tabs.push(Tab {
+        let new_tab = Tab {
             path,
             editor,
             dirty: false,
+            preview,
             edit_gen: 0,
             saving: false,
             stamp,
+            disk: None,
+            lines,
+            applied: config,
+            marks,
+            gutter_key: None,
             _sub: sub,
-        });
-        self.active = self.tabs.len() - 1;
+        };
+        // A preview takes the place of the previous preview, if there is one.
+        match self
+            .tabs
+            .iter()
+            .position(|t| preview && t.preview && !t.dirty)
+        {
+            Some(i) => {
+                self.tabs[i] = new_tab;
+                self.active = i;
+            }
+            None => {
+                self.tabs.push(new_tab);
+                self.active = self.tabs.len() - 1;
+            }
+        }
+        self.refresh_gutter(window, cx);
         if let Some((p, line)) = self.pending_jump.take() {
             if self.tabs[self.active].path == p {
                 self.jump_to(self.active, line, window, cx);
@@ -480,38 +665,94 @@ impl Workbench {
     }
 
     /// Applies the editor settings to one editor (also used when they change).
+    /// The editor options the settings ask for, adjusted for a file of `lines` lines: word
+    /// wrap lays out the whole document at once and takes seconds on a big file, and folding,
+    /// indent guides and whitespace marks are also work that grows with the file.
+    pub(crate) fn editor_config(&self, lines: usize) -> EditorConfig {
+        let s = &self.settings;
+        let (wrap_ok, extras_ok) = size_limits(lines);
+        let huge = !extras_ok;
+        EditorConfig {
+            tab_size: s.int("tab_size") as usize,
+            hard_tabs: !s.bool("insert_spaces"),
+            wrap: s.bool("soft_wrap") && wrap_ok,
+            numbers: s.bool("line_numbers"),
+            guides: s.bool("indent_guides") && !huge,
+            whitespace: s.bool("show_whitespace") && !huge,
+            folding: s.bool("code_folding") && !huge,
+            close: s.bool("auto_close_brackets"),
+            smart: s.bool("smart_indent"),
+        }
+    }
+
+    /// Applies editor options, calling only the setters whose value differs from `prev`
+    /// (`None` = everything). Changing wrapping or folding makes the editor lay the whole
+    /// document out again, which takes seconds on a big file, so unchanged options are
+    /// never touched.
     pub(crate) fn configure_editor(
         &self,
         editor: &Entity<EditorState>,
+        prev: Option<&EditorConfig>,
+        c: &EditorConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let s = &self.settings;
+        let changed = |f: fn(&EditorConfig) -> bool| prev.is_none_or(|p| f(p) != f(c));
         let tab = TabSize {
-            tab_size: s.int("tab_size") as usize,
-            hard_tabs: !s.bool("insert_spaces"),
+            tab_size: c.tab_size,
+            hard_tabs: c.hard_tabs,
         };
+        let tab_changed =
+            prev.is_none_or(|p| (p.tab_size, p.hard_tabs) != (c.tab_size, c.hard_tabs));
         let (wrap, numbers, guides) = (
-            s.bool("soft_wrap"),
-            s.bool("line_numbers"),
-            s.bool("indent_guides"),
+            changed(|c| c.wrap),
+            changed(|c| c.numbers),
+            changed(|c| c.guides),
         );
         let (whitespace, folding, close, smart) = (
-            s.bool("show_whitespace"),
-            s.bool("code_folding"),
-            s.bool("auto_close_brackets"),
-            s.bool("smart_indent"),
+            changed(|c| c.whitespace),
+            changed(|c| c.folding),
+            changed(|c| c.close),
+            changed(|c| c.smart),
         );
         editor.update(cx, |e, cx| {
-            e.set_soft_wrap(wrap, window, cx);
-            e.set_line_number(numbers, window, cx);
-            e.set_tab_size(tab, cx);
-            e.set_indent_guides(guides, window, cx);
-            e.set_show_whitespaces(whitespace, window, cx);
-            e.set_folding(folding, window, cx);
-            e.set_auto_close(close, window, cx);
-            e.set_smart_indent(smart, window, cx);
+            if wrap {
+                e.set_soft_wrap(c.wrap, window, cx);
+            }
+            if numbers {
+                e.set_line_number(c.numbers, window, cx);
+            }
+            if tab_changed {
+                e.set_tab_size(tab, cx);
+            }
+            if guides {
+                e.set_indent_guides(c.guides, window, cx);
+            }
+            if whitespace {
+                e.set_show_whitespaces(c.whitespace, window, cx);
+            }
+            if folding {
+                e.set_folding(c.folding, window, cx);
+            }
+            if close {
+                e.set_auto_close(c.close, window, cx);
+            }
+            if smart {
+                e.set_smart_indent(c.smart, window, cx);
+            }
         });
+    }
+
+    /// Re-applies the editor options of every open tab after a settings change.
+    pub(crate) fn reconfigure_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for i in 0..self.tabs.len() {
+            let cfg = self.editor_config(self.tabs[i].lines);
+            if cfg != self.tabs[i].applied {
+                let (editor, prev) = (self.tabs[i].editor.clone(), self.tabs[i].applied.clone());
+                self.configure_editor(&editor, Some(&prev), &cfg, window, cx);
+                self.tabs[i].applied = cfg;
+            }
+        }
     }
 
     /// Saves the tab `delay` after its last edit, if it has not changed since (`gen`).
@@ -742,5 +983,19 @@ impl Workbench {
         );
         cx.notify();
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn big_files_lose_the_features_that_scale_with_size() {
+        assert_eq!(size_limits(1), (true, true));
+        assert_eq!(size_limits(WRAP_MAX_LINES), (true, true));
+        assert_eq!(size_limits(WRAP_MAX_LINES + 1), (false, true));
+        assert_eq!(size_limits(HUGE_FILE_LINES), (false, true));
+        assert_eq!(size_limits(HUGE_FILE_LINES + 1), (false, false));
     }
 }

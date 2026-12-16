@@ -22,6 +22,7 @@ impl Workbench {
     }
 
     pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
+        self.palette_files = None;
         if self.palette.take().is_some() {
             cx.notify();
         }
@@ -47,6 +48,12 @@ impl Workbench {
                 "Delete selected (move to trash)",
                 &["remove", "file"],
                 DeleteEntry,
+            ),
+            item("Go to file…", &["open", "quick", "find file"], QuickOpen),
+            item(
+                "Clone repository…",
+                &["git", "download", "github", "checkout"],
+                CloneRepository,
             ),
             item("Find in files", &["search", "grep"], FindInFiles),
             item("New chat", &["conversation"], NewChatAction),
@@ -78,12 +85,34 @@ impl Workbench {
             ),
             item("New terminal shell", &["restart", "shell"], NewTerminal),
         ];
+        let files = self.palette_files.clone();
+        let root = self.workspace.clone().unwrap_or_default();
+        let commands = match &files {
+            Some(list) => list
+                .iter()
+                .map(|p| {
+                    CommandItem::new()
+                        .label(p.strip_prefix(&root).unwrap_or(p).display().to_string())
+                })
+                .collect(),
+            None => commands,
+        };
         let close = move |_: &mut Window, cx: &mut App| {
             me.update(cx, |this, cx| this.close_palette(cx)).ok();
         };
         let close_confirm =
-            move |_: gpui_kit::component::IndexPath, _: &mut Window, cx: &mut App| {
-                me2.update(cx, |this, cx| this.close_palette(cx)).ok();
+            move |ix: gpui_kit::component::IndexPath, window: &mut Window, cx: &mut App| {
+                me2.update(cx, |this, cx| {
+                    let pick = this
+                        .palette_files
+                        .as_ref()
+                        .and_then(|f| f.get(ix.row).cloned());
+                    this.close_palette(cx);
+                    if let Some(p) = pick {
+                        this.open_file(p, window, cx);
+                    }
+                })
+                .ok();
             };
         let me3 = cx.entity().downgrade();
         Some(
@@ -112,7 +141,11 @@ impl Workbench {
                         .child(
                             Command::new(&state)
                                 .items(commands)
-                                .placeholder("Type a command…")
+                                .placeholder(if files.is_some() {
+                                    "Type a file name…"
+                                } else {
+                                    "Type a command…"
+                                })
                                 .max_h(px(360.))
                                 .on_confirm(close_confirm)
                                 .on_cancel(close),

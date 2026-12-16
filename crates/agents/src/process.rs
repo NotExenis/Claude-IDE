@@ -15,6 +15,7 @@ pub(crate) fn spawn_cli(
     prompt: String,
     parse: fn(&str) -> Vec<AgentEvent>,
 ) -> std::io::Result<Run> {
+    crate::exe::quiet(&mut cmd);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

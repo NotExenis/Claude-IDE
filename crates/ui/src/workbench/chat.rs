@@ -29,6 +29,7 @@ impl Workbench {
     pub(crate) fn new_chat(&mut self, cx: &mut Context<Self>) {
         self.current = None;
         self.messages.clear();
+        self.chat_visible = CHAT_WINDOW;
         self.screen = Screen::Workbench;
         self.notice.clear();
         cx.notify();
@@ -36,6 +37,7 @@ impl Workbench {
 
     pub(crate) fn select_chat(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.current = Some(id);
+        self.chat_visible = CHAT_WINDOW;
         self.screen = Screen::Workbench;
         self.notice.clear();
         self.reload_messages();
@@ -133,6 +135,28 @@ impl Workbench {
         .detach();
     }
 
+    /// Adds a file or folder to the next message. The agent is told its path and reads it
+    /// itself, so nothing is copied into the chat history.
+    pub(crate) fn attach_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let shown = self
+            .workspace
+            .as_deref()
+            .and_then(|w| path.strip_prefix(w).ok())
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if shown.is_empty() || self.attachments.contains(&shown) {
+            return;
+        }
+        if self.attachments.len() >= MAX_ATTACHMENTS {
+            self.notice = format!("At most {MAX_ATTACHMENTS} attachments per message.");
+        } else {
+            self.attachments.push(shown);
+        }
+        self.show_chat = true;
+        cx.notify();
+    }
+
     pub(crate) fn scroll_chat_to_end(&self, window: &mut Window) {
         let handle = self.chat_scroll.clone();
         window.on_next_frame(move |window, _| {
@@ -189,8 +213,12 @@ impl Workbench {
 
         let prior = self.messages.clone();
         self.note_if_switched(chat_id, &prior, &account);
+        let text = with_attachments(&text, &self.attachments);
         match self.db.add_message(chat_id, Role::User, &text, None) {
-            Ok(m) => self.messages.push(m),
+            Ok(m) => {
+                self.messages.push(m);
+                self.attachments.clear();
+            }
             Err(e) => {
                 self.notice = format!("Could not save message: {e}");
                 cx.notify();
@@ -200,6 +228,7 @@ impl Workbench {
         self.chat_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.notice.clear();
+        self.approval = None;
         self.start_turn(chat_id, text, account, prior, window, cx);
     }
 
@@ -303,13 +332,21 @@ impl Workbench {
             transcript::build_prompt(&turns, &message, &budget)
         };
         let provider = account.provider;
+        let grants = std::mem::take(&mut self.grants);
+        let mut allowed_tools = self.settings.allowed_tools.clone();
+        if self.settings.bool("agent_allow_all") && !grants.removals {
+            allowed_tools
+                .extend(["Bash", "PowerShell", "WebFetch", "WebSearch"].map(str::to_owned));
+        }
+        allowed_tools.extend(grants.rules);
         let req = RunRequest {
             config_dir: PathBuf::from(&account.dir),
             prompt,
             resume,
             cwd: Some(cwd.clone()),
             allow_edits: self.allow_edits,
-            allowed_tools: self.settings.allowed_tools.clone(),
+            allowed_tools,
+            allow_removals: grants.removals,
             allow_shell: self.settings.bool("cursor_shell"),
             instructions: self.settings.text("agent_instructions"),
             model: (account.provider == Provider::Cursor)
@@ -354,11 +391,66 @@ impl Workbench {
             session_id: None,
             cwd,
             tools: Vec::new(),
+            denied: Vec::new(),
             _task: task,
         });
         self.refresh_chats(cx);
         self.scroll_chat_to_end(window);
         cx.notify();
+    }
+
+    /// The user's answer to a refused command. Anything that deletes is only ever allowed
+    /// for the one turn that follows, never saved.
+    pub(crate) fn answer_approval(
+        &mut self,
+        choice: Approval,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.run.is_some() {
+            return;
+        }
+        let Some(p) = self.approval.take() else {
+            return;
+        };
+        if choice == Approval::Deny {
+            cx.notify();
+            return;
+        }
+        let mut rules = Vec::new();
+        for d in &p.denials {
+            let lasting = match choice {
+                Approval::Always if !d.is_removal() => d.lasting_rule(),
+                _ => None,
+            };
+            match lasting {
+                Some(rule) => {
+                    let _ = self.settings.add_tool(&rule);
+                }
+                None => rules.push(d.once_rule()),
+            }
+        }
+        if choice == Approval::Everything {
+            self.settings.set(&self.db, "agent_allow_all", "on");
+        }
+        self.settings.save_tools(&self.db);
+        self.apply_settings(window, cx);
+        // Rules that only apply to this turn (removals, or commands too odd to save).
+        self.grants = super::Grants {
+            removals: p.denials.iter().any(|d| d.is_removal()),
+            rules,
+        };
+        let prior = self.messages.clone();
+        self.notice.clear();
+        self.start_turn(
+            p.chat_id,
+            "You now have permission for what was just denied. Carry on with it and finish the task."
+                .into(),
+            p.account,
+            prior,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
@@ -448,6 +540,13 @@ impl Workbench {
                     self.apply_change(change, window, cx);
                 }
             }
+            AgentEvent::Denied(list) => {
+                for d in list {
+                    if !run.denied.contains(&d) {
+                        run.denied.push(d);
+                    }
+                }
+            }
             AgentEvent::Usage(u) => {
                 let id = run.account.id;
                 let rec = UsageRecord {
@@ -485,6 +584,13 @@ impl Workbench {
                     if let Some(sid) = session_id.or(run.session_id) {
                         let cwd = run.cwd.to_string_lossy();
                         let _ = self.db.set_session(chat_id, run.account.id, &sid, &cwd);
+                        if !run.denied.is_empty() && run.account.provider == Provider::Claude {
+                            self.approval = Some(super::PendingApproval {
+                                chat_id,
+                                account: run.account.clone(),
+                                denials: run.denied.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -515,17 +621,90 @@ impl Workbench {
         match self.changes.iter_mut().find(|c| c.path == path) {
             Some(row) => {
                 row.diff.extend(change.diff);
+                row.hunks
+                    .extend(change.hunks.into_iter().map(|h| (h, false)));
                 row.reverted = false;
             }
             None => self.changes.push(ChangeRow {
                 path: path.clone(),
                 original: change.original,
                 diff: change.diff,
+                hunks: change.hunks.into_iter().map(|h| (h, false)).collect(),
                 show_diff: false,
                 reverted: false,
             }),
         }
         self.refresh_after_disk_change(&path, window, cx);
+    }
+
+    /// Undoes one hunk of an agent change, leaving the rest of the file (and any edits made
+    /// since) alone.
+    pub(crate) fn revert_hunk(
+        &mut self,
+        row: usize,
+        hunk: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, h)) = self.changes.get(row).filter(|c| !c.reverted).and_then(|c| {
+            Some((
+                c.path.clone(),
+                c.hunks.get(hunk).filter(|h| !h.1)?.0.clone(),
+            ))
+        }) else {
+            return;
+        };
+        if self.tabs.iter().any(|t| t.path == path && t.dirty) {
+            self.editor_notice = format!(
+                "Save or discard your edits to “{}” before reverting part of the agent's change.",
+                super::files::file_name(&path)
+            );
+            cx.notify();
+            return;
+        }
+        let remote = self.remote.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let p = path.clone();
+            let res = bridge::run(async move {
+                let (text, _) = super::files::read_text(remote.clone(), &p).await?;
+                let updated = h.revert_in(&text).map_err(str::to_owned)?;
+                match remote {
+                    Some(r) => r
+                        .write_file(&p.to_string_lossy(), updated.as_bytes(), None)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                    None => crate::workspace::save_file(&p, &updated)
+                        .await
+                        .map_err(|e| e.to_string()),
+                }
+            })
+            .await
+            .and_then(|r| r);
+            this.update_in(cx, |this, window, cx| match res {
+                Ok(()) => {
+                    if let Some(h) = this
+                        .changes
+                        .get_mut(row)
+                        .and_then(|c| c.hunks.get_mut(hunk))
+                    {
+                        h.1 = true;
+                    }
+                    this.editor_notice.clear();
+                    this.refresh_after_disk_change(&path, window, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.editor_notice = format!(
+                        "Could not revert that part of {}: {e}",
+                        super::files::file_name(&path)
+                    );
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn revert_change(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -583,6 +762,36 @@ impl Workbench {
     }
 }
 
+/// How many of the newest messages the chat shows at first, and how many more each "show
+/// earlier" adds. Every shown message is laid out again on every render, so a long chat
+/// made every click in the app slower.
+pub(crate) const CHAT_WINDOW: usize = 24;
+
+/// Most files attached to one message.
+const MAX_ATTACHMENTS: usize = 12;
+
+/// The message with a closing note naming the attached files (after the text, so a leading
+/// `/skill` still works).
+pub(crate) fn with_attachments(text: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        return text.to_string();
+    }
+    let list: Vec<String> = files.iter().map(|f| format!("`{f}`")).collect();
+    format!(
+        "{text}\n\nAttached files (read them if they matter): {}",
+        list.join(", ")
+    )
+}
+
+/// How the user answered a refused command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Approval {
+    Once,
+    Always,
+    Everything,
+    Deny,
+}
+
 /// Shows server paths instead of mount paths in a line of agent output.
 fn mount_text(pair: &Option<(String, String)>, s: &str) -> String {
     match pair {
@@ -630,6 +839,14 @@ mod tests {
             account_id: None,
             account_name: None,
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn attachments_go_after_the_text() {
+        assert_eq!(with_attachments("hi", &[]), "hi");
+        let m = with_attachments("/review this", &["src/a.rs".into(), "b.md".into()]);
+        assert!(m.starts_with("/review this\n\n"));
+        assert!(m.ends_with("`src/a.rs`, `b.md`"));
     }
 
     #[core::prelude::v1::test]

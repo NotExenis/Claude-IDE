@@ -96,6 +96,8 @@ fn fetch_with(url: &str, work_dir: &Path, extra_config: &[&str]) -> Result<Vec<S
 
 fn clone(url: &str, dest: &Path, extra_config: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.args([
         "-c",
         "protocol.ext.allow=never",

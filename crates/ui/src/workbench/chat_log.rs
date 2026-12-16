@@ -1,0 +1,313 @@
+//! The conversation's message list, as a view of its own.
+//!
+//! Every click in the app re-renders the workbench, and a long chat (each reply a markdown
+//! view) made each of those renders slow. Here the log is a separate view that the
+//! workbench shows cached: gpui reuses its last layout and paint until the log is told
+//! something changed (`Workbench::sync_chat_log`).
+use super::chat::CHAT_WINDOW;
+use super::chat_view::tool_line;
+use super::Workbench;
+use crate::widgets::icon_button;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::*;
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::*;
+use gpui_kit::*;
+use std::hash::{Hash, Hasher};
+use store::{Message, Role};
+
+/// The message list. It reads what to show from the workbench when it renders.
+pub struct ChatLog {
+    wb: WeakEntity<Workbench>,
+    scroll: ScrollHandle,
+}
+
+impl ChatLog {
+    pub fn new(wb: WeakEntity<Workbench>, scroll: ScrollHandle) -> Self {
+        Self { wb, scroll }
+    }
+}
+
+/// The reply being streamed, copied out of the workbench for one render.
+struct Streaming {
+    account: String,
+    buf: String,
+    tools: Vec<(String, Option<bool>)>,
+}
+
+impl Render for ChatLog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let Some(wb) = self.wb.upgrade() else {
+            return div().into_any_element();
+        };
+        // Copy what is needed so the workbench is not borrowed while building elements.
+        let (messages, first, streaming, show_tools, chat_font) = {
+            let wb = wb.read(cx);
+            let first = wb.messages.len().saturating_sub(wb.chat_visible);
+            let show_tools = wb.settings.bool("show_tool_calls");
+            let streaming = wb
+                .run
+                .as_ref()
+                .filter(|r| Some(r.chat_id) == wb.current)
+                .map(|r| Streaming {
+                    account: r.account.name.clone(),
+                    buf: r.buf.clone(),
+                    tools: r.tools.iter().map(|t| (t.summary.clone(), t.ok)).collect(),
+                });
+            (
+                wb.messages[first..].to_vec(),
+                first,
+                streaming,
+                show_tools,
+                px(wb.settings.int("chat_font_size") as f32),
+            )
+        };
+
+        let mut log = div()
+            .text_size(chat_font)
+            .id("chat-log")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap_5()
+            .px_4()
+            .py_5();
+        if first > 0 {
+            log = log.child(
+                div().flex().justify_center().child(
+                    Button::new("chat-earlier")
+                        .small()
+                        .ghost()
+                        .label(format!("Show {} earlier messages", first.min(CHAT_WINDOW)))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.wb
+                                .update(cx, |wb, cx| {
+                                    wb.chat_visible += CHAT_WINDOW;
+                                    cx.notify();
+                                })
+                                .ok();
+                        })),
+                ),
+            );
+        }
+        for m in &messages {
+            log = log.child(message_row(m, show_tools, &theme, cx));
+        }
+        if let Some(run) = streaming {
+            for (summary, ok) in run.tools.iter().filter(|_| show_tools) {
+                log = log.child(tool_line(summary, Some(*ok), &theme));
+            }
+            let body: AnyElement = if run.buf.is_empty() {
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child("Thinking…")
+                    .into_any_element()
+            } else {
+                TextView::markdown(ElementId::from(("stream", 0usize)), run.buf.clone())
+                    .into_any_element()
+            };
+            log = log.child(bubble(
+                usize::MAX,
+                run.account,
+                body,
+                None,
+                true,
+                &theme,
+                cx,
+            ));
+        }
+        log.into_any_element()
+    }
+}
+
+fn message_row(
+    m: &Message,
+    show_tools: bool,
+    theme: &Theme,
+    cx: &mut Context<ChatLog>,
+) -> AnyElement {
+    match m.role {
+        Role::Note => div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(div().flex_1().h(px(1.)).bg(theme.border))
+            .child(m.content.clone())
+            .child(div().flex_1().h(px(1.)).bg(theme.border))
+            .into_any_element(),
+        Role::Tool if !show_tools => div().into_any_element(),
+        Role::Tool => tool_line(&m.content, None, theme),
+        Role::User | Role::Assistant => {
+            let assistant = m.role == Role::Assistant;
+            let who = if assistant {
+                m.account_name
+                    .clone()
+                    .unwrap_or_else(|| "removed account".into())
+            } else {
+                "You".into()
+            };
+            let content = m.content.clone();
+            let body: AnyElement = if assistant {
+                TextView::markdown(ElementId::from(("msg", m.id as usize)), content.clone())
+                    .selectable(true)
+                    .into_any_element()
+            } else {
+                div().child(content.clone()).into_any_element()
+            };
+            bubble(
+                m.id as usize,
+                who,
+                body,
+                Some(content),
+                assistant,
+                theme,
+                cx,
+            )
+        }
+    }
+}
+
+impl Workbench {
+    /// A fingerprint of everything the chat log shows. When it changes, the cached log view
+    /// is told to render again; otherwise it is reused as it was.
+    fn chat_log_fingerprint(&self, cx: &App) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.current.hash(&mut h);
+        self.messages.len().hash(&mut h);
+        if let Some(last) = self.messages.last() {
+            (last.id, last.content.len()).hash(&mut h);
+        }
+        self.chat_visible.hash(&mut h);
+        self.settings.bool("show_tool_calls").hash(&mut h);
+        self.settings.int("chat_font_size").hash(&mut h);
+        let theme = cx.theme();
+        format!(
+            "{:?}{:?}{:?}{:?}{:?}",
+            theme.background,
+            theme.foreground,
+            theme.primary,
+            theme.muted_foreground,
+            theme.font_size
+        )
+        .hash(&mut h);
+        if let Some(run) = self
+            .run
+            .as_ref()
+            .filter(|r| Some(r.chat_id) == self.current)
+        {
+            run.account.name.hash(&mut h);
+            run.buf.len().hash(&mut h);
+            run.tools.len().hash(&mut h);
+            for t in &run.tools {
+                t.ok.hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Re-renders the chat log if (and only if) what it shows changed.
+    pub(crate) fn sync_chat_log(&mut self, cx: &mut Context<Self>) {
+        let sig = self.chat_log_fingerprint(cx);
+        if sig != self.chat_log_sig {
+            self.chat_log_sig = sig;
+            self.chat_log.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
+/// One chat message. Replies are flat with an avatar; your messages are a
+/// right-aligned bubble.
+fn bubble(
+    id: usize,
+    who: String,
+    body: AnyElement,
+    copy: Option<String>,
+    assistant: bool,
+    theme: &Theme,
+    cx: &mut Context<ChatLog>,
+) -> AnyElement {
+    if !assistant {
+        return div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .max_w(relative(0.88))
+                    .px_3()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(theme.primary.opacity(0.14))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.28))
+                    .child(body),
+            )
+            .into_any_element();
+    }
+    let group = SharedString::from(format!("msg-{id}"));
+    let initial = who
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_default();
+    let mut header = div().flex().items_center().h(px(24.)).child(
+        div()
+            .flex_1()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .child(who),
+    );
+    if let Some(text) = copy {
+        header = header.child(
+            div()
+                .invisible()
+                .group_hover(group.clone(), |s| s.visible())
+                .child(
+                    icon_button(("copy", id), IconName::Copy, "Copy reply")
+                        .xsmall()
+                        .on_click(cx.listener(move |_, _, _w, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        })),
+                ),
+        );
+    }
+    div()
+        .group(group)
+        .w_full()
+        .flex()
+        .items_start()
+        .gap_3()
+        .child(
+            div()
+                .flex_none()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(theme.primary.opacity(0.18))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.primary)
+                .child(initial),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(header)
+                .child(body),
+        )
+        .into_any_element()
+}

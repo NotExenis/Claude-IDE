@@ -69,11 +69,11 @@ impl Workbench {
         if cx.theme().font_size != ui_font {
             Theme::global_mut(cx).font_size = ui_font;
         }
-        // Open editors.
-        let tabs: Vec<_> = self.tabs.iter().map(|t| t.editor.clone()).collect();
-        for editor in tabs {
-            self.configure_editor(&editor, window, cx);
+        if cx.theme().is_dark() != (self.settings.text("color_theme") != "light") {
+            self.apply_theme_choice(cx);
         }
+        // Open editors.
+        self.reconfigure_tabs(window, cx);
         self.settings.save_tools(&self.db);
         if filter_changed {
             self.refresh_tree(window, cx);
@@ -408,10 +408,9 @@ impl Workbench {
             );
         }
         if self.settings.allowed_tools.is_empty() {
-            tools =
-                tools.child(div().text_xs().text_color(theme.muted_foreground).child(
-                    "Nothing allowed: the agent can read and edit files but not run commands.",
-                ));
+            tools = tools.child(div().text_xs().text_color(theme.muted_foreground).child(
+                "Nothing saved: you will be asked the first time Claude wants to run a command.",
+            ));
         }
         let mut presets = div().flex().flex_wrap().gap_1p5();
         for (i, (label, patterns)) in TOOL_PRESETS.iter().enumerate() {
@@ -436,9 +435,10 @@ impl Workbench {
             )
             .child(
                 div().text_xs().text_color(theme.muted_foreground).child(
-                    "Claude runs headless here, so it cannot ask first: anything not listed is denied. \
-                     A pattern like Bash(git status:*) allows that command and its arguments. Everything \
-                     matching runs on your machine with your rights, also in a remote folder (it is mounted locally).",
+                    "Anything not listed is asked about in the chat, where you can allow it once, always, or \
+                     everything. A pattern like Bash(git status:*) allows that command and its arguments. \
+                     Deleting files is never allowed in advance: it is asked every time. Allowed commands \
+                     run on your machine with your rights, also in a remote folder (it is mounted locally).",
                 ),
             )
             .child(tools)
@@ -687,9 +687,6 @@ impl Workbench {
                                 .child(format!("Data folder: {}", data.display())),
                         ),
                 );
-        }
-        if !self.settings_notice.is_empty() {
-            page = page.child(widgets::banner(self.settings_notice.clone(), theme.danger));
         }
         div()
             .id("settings-page")
