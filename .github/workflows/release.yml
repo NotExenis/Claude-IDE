@@ -43,7 +43,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev
+            libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev \
+            desktop-file-utils zsync
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p ui
