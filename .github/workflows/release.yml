@@ -105,6 +105,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # The signing step reads packaging/release-signing.pub from the repository.
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: assets
