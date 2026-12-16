@@ -1,0 +1,66 @@
+# Architecture
+
+## Principles
+
+1. **CLIs, not APIs.** AI access goes through the vendors' official command-line tools run as
+   subprocesses. No API keys, no direct HTTP to vendors, no token handling. Each account gets an
+   isolated config directory (`CLAUDE_CONFIG_DIR` for Claude).
+2. **The app owns the history.** SQLite is the source of truth for chats. A CLI's own session id is
+   metadata for resuming on the same account only. Switching account starts a fresh CLI session
+   seeded with a condensed transcript from our database.
+3. **Provider abstraction.** Everything provider-specific sits behind `AgentBackend` in `agents`,
+   which emits a provider-neutral `AgentEvent` stream. The UI sees only events.
+4. **CLI output is unstable.** Parsers are defensive (unknown events are ignored), isolated per
+   provider, and tested with recorded, scrubbed fixtures.
+5. **The UI thread never blocks.** A dedicated tokio runtime runs subprocesses and I/O; gpui tasks
+   await results through `bridge::run`.
+
+## Crates
+
+| crate | role | depends on |
+|---|---|---|
+| `store` | SQLite schema, accounts, chats, settings. No UI/process code | rusqlite |
+| `agents` | `AgentBackend`, Claude and Cursor adapters, transcript condenser, CLI discovery | tokio |
+| `skills` | skill parsing/validation, bundled skills, folder/git import, per-account sync, project suggestions | |
+| `terminal` | PTY + `vt100` emulation, snapshots, history search, mouse modes | portable-pty |
+| `remote` | SSH hosts, remote file operations, search, connection checks, sshfs mounts | system `ssh` |
+| `extensions` | manifest, install-time checks, SHA-256 integrity, `wasmi` sandbox runtime | wasmi |
+| `ui` | the gpui application; `workbench/` holds the views and state | all of the above |
+
+`agents`, `store`, `skills`, `terminal`, `remote` and `extensions` never depend on gpui.
+
+## Chat flow
+
+`send` stores the user message, then `start_turn` builds a `RunRequest` (account config dir,
+prompt via stdin, resume id if the same account gave the last reply, working directory, edit
+permission, command allow-list, standing instructions) and starts the backend. Events stream into
+`on_agent_event`: text deltas, tool cards, file changes (with the original text for diffs and
+revert), usage. If the account differs from the last assistant reply, the prompt carries a
+transcript built by `agents::transcript` within a character budget.
+
+## Remote (SSH)
+
+All remote operations are one POSIX `sh` script piped to `ssh <host> sh -s`, so the remote
+login shell never parses our quoting; file content travels base64-encoded; saves are atomic and
+conflict-checked with a size+mtime stamp. Connections are shared through OpenSSH multiplexing
+(`ControlMaster`) where it exists (Linux/macOS). Windows' OpenSSH lacks it: every operation opens
+its own connection, so logins must be key/agent based. Anything interactive (password,
+passphrase, host key) happens in a real terminal pane. For the AI on a remote folder, the folder
+is mounted with `sshfs` and the local CLI runs inside the mount; agent paths are translated
+back to server paths at the boundary.
+
+## Extensions
+
+A package is a folder with `extension.toml` (themes, snippets, commands, completions, an
+optional `.wasm`). `extensions::inspect_dir` runs all install checks; `install` copies only the
+checked files and records a hash that is re-verified on every load. The runtime instantiates the
+module fresh per call with fuel and memory limits; host functions are gated by permissions and
+only *collect* effects (notify, insert, file writes) that the app applies itself. See
+[EXTENSIONS.md](EXTENSIONS.md) and [SECURITY.md](../SECURITY.md).
+
+## Platform notes
+
+Windows and macOS support is tracked in the README. Code that touches the OS is guarded with `cfg`
+(Unix permissions and sockets, `/proc`, `fusermount`, symlinks) and has Windows/macOS
+alternatives or a clear "unavailable". Remote paths are POSIX strings even on Windows: the
+`remote` crate converts separators before a path reaches the server.

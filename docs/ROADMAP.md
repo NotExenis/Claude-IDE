@@ -1,0 +1,30 @@
+# Roadmap
+
+Working notes on where the project is going. Not a promise.
+
+## Before a first public release
+
+- **Pick a name** that does not use vendor trademarks (the current name contains "Claude"),
+  and rename the data folder, the extension SDK crate and the `CLAUDE_IDE_*` developer variables
+  in one pass. Do this before anyone has data or extensions to migrate.
+- **Windows**: run the UI and fix what breaks (it type-checks but has not been run); installer
+  and code signing; app icon; ConPTY terminal polish; decide how to ship remote work without
+  OpenSSH multiplexing (a persistent `ssh` process speaking a small protocol would fix it).
+- **macOS**: build the UI, platform shortcuts (Cmd), `macFUSE`/`sshfs` handling, signing and
+  notarization.
+- CI on all three systems (workflow in `.github/workflows`), release binaries with
+  `THIRD_PARTY_LICENSES.txt`.
+
+## Product
+
+- Terminal splits; language servers (LSP) for diagnostics and navigation; lighter markdown
+  rendering for very long chats.
+- Extension API v2: per-extension settings, keybindings, hover and definition providers, language
+  servers, snippet tab stops, state between calls, a gallery with signatures.
+- Remote: trash instead of permanent delete, agent shell commands on the server.
+
+## Known limits
+
+- Cursor allows one login per machine (it keeps it in the system keyring), so one Cursor account.
+- Headless agents cannot ask for permission per call; a command allow-list replaces prompts.
+- Release binaries are large (~58 MB) mostly because of tree-sitter grammars and the GPU stack.

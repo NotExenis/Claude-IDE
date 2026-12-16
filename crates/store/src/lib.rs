@@ -1,0 +1,676 @@
+//! SQLite persistence: accounts now, chat history later.
+use rusqlite::{params, Connection};
+use std::path::Path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Cursor,
+}
+
+impl Provider {
+    fn as_str(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Cursor => "cursor",
+        }
+    }
+    /// Human-readable name for the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude",
+            Provider::Cursor => "Cursor",
+        }
+    }
+    /// Unknown values fall back to Claude.
+    fn parse(s: &str) -> Self {
+        match s {
+            "cursor" => Provider::Cursor,
+            _ => Provider::Claude,
+        }
+    }
+}
+
+/// A registered AI account. `dir` is its isolated CLI config directory.
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub id: i64,
+    pub name: String,
+    pub provider: Provider,
+    pub dir: String,
+}
+
+/// Last known rate-limit usage for an account. Fractions are 0.0 to 1.0;
+/// reset times are unix seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRecord {
+    pub account_id: i64,
+    pub five_hour: Option<f64>,
+    pub seven_day: Option<f64>,
+    pub five_hour_resets_at: Option<i64>,
+    pub seven_day_resets_at: Option<i64>,
+    pub status: String,
+}
+
+/// A conversation. History is shared across all accounts.
+#[derive(Debug, Clone)]
+pub struct Chat {
+    pub id: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    /// A marker shown in the history (e.g. an account switch). Never sent to a model.
+    Note,
+    /// A tool the agent used (shown as a card; never replayed to a model).
+    Tool,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Note => "note",
+            Role::Tool => "tool",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s {
+            "assistant" => Role::Assistant,
+            "note" => Role::Note,
+            "tool" => Role::Tool,
+            _ => Role::User,
+        }
+    }
+}
+
+/// One chat message. Assistant messages record which account produced them;
+/// the name is a snapshot so it survives account removal.
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub id: i64,
+    pub chat_id: i64,
+    pub role: Role,
+    pub content: String,
+    pub account_id: Option<i64>,
+    pub account_name: Option<String>,
+}
+
+pub struct Db {
+    conn: Connection,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                dir TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS chats (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                account_name TEXT,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );
+            CREATE TABLE IF NOT EXISTS account_usage (
+                account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                five_hour REAL,
+                seven_day REAL,
+                five_hour_resets_at INTEGER,
+                seven_day_resets_at INTEGER,
+                status TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS skill_disabled (
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                PRIMARY KEY (account_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ssh_hosts (
+                id INTEGER PRIMARY KEY,
+                target TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                PRIMARY KEY (chat_id, account_id)
+            );",
+        )?;
+        let db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    /// Adds columns introduced after the first release to existing databases.
+    fn migrate(&self) -> Result<()> {
+        let has_cwd = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('chat_sessions') WHERE name = 'cwd'")?
+            .exists([])?;
+        if !has_cwd {
+            self.conn.execute(
+                "ALTER TABLE chat_sessions ADD COLUMN cwd TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Names of skills switched off for an account (everything else is on).
+    pub fn disabled_skills(&self, account_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM skill_disabled WHERE account_id = ?1 ORDER BY name")?;
+        let rows = stmt.query_map(params![account_id], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn set_skill_enabled(&self, account_id: i64, name: &str, enabled: bool) -> Result<()> {
+        if enabled {
+            self.conn.execute(
+                "DELETE FROM skill_disabled WHERE account_id = ?1 AND name = ?2",
+                params![account_id, name],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO skill_disabled (account_id, name) VALUES (?1, ?2)",
+                params![account_id, name],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        Ok(match rows.next()? {
+            Some(r) => Some(r.get(0)?),
+            None => None,
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_account(&self, name: &str, provider: Provider, dir: &str) -> Result<Account> {
+        self.conn.execute(
+            "INSERT INTO accounts (name, provider, dir) VALUES (?1, ?2, ?3)",
+            params![name, provider.as_str(), dir],
+        )?;
+        Ok(Account {
+            id: self.conn.last_insert_rowid(),
+            name: name.into(),
+            provider,
+            dir: dir.into(),
+        })
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, provider, dir FROM accounts ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Account {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                provider: Provider::parse(&r.get::<_, String>(2)?),
+                dir: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn create_chat(&self, title: &str) -> Result<Chat> {
+        self.conn
+            .execute("INSERT INTO chats (title) VALUES (?1)", params![title])?;
+        Ok(Chat {
+            id: self.conn.last_insert_rowid(),
+            title: title.into(),
+        })
+    }
+
+    /// Most recently active first.
+    pub fn list_chats(&self) -> Result<Vec<Chat>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, title FROM chats ORDER BY updated_at DESC, id DESC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Chat {
+                id: r.get(0)?,
+                title: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Chats whose title or any message contains `query` (case-insensitive).
+    pub fn search_chats(&self, query: &str) -> Result<Vec<Chat>> {
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.title FROM chats c
+             WHERE c.title LIKE ?1 ESCAPE '\\'
+                OR EXISTS (SELECT 1 FROM messages m
+                           WHERE m.chat_id = c.id AND m.content LIKE ?1 ESCAPE '\\')
+             ORDER BY c.updated_at DESC, c.id DESC",
+        )?;
+        let rows = stmt.query_map(params![pattern], |r| {
+            Ok(Chat {
+                id: r.get(0)?,
+                title: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn delete_chat(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM chats WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn add_message(
+        &self,
+        chat_id: i64,
+        role: Role,
+        content: &str,
+        account: Option<&Account>,
+    ) -> Result<Message> {
+        self.conn.execute(
+            "INSERT INTO messages (chat_id, role, content, account_id, account_name)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                chat_id,
+                role.as_str(),
+                content,
+                account.map(|a| a.id),
+                account.map(|a| a.name.as_str())
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "UPDATE chats SET updated_at = strftime('%s','now') WHERE id = ?1",
+            params![chat_id],
+        )?;
+        Ok(Message {
+            id,
+            chat_id,
+            role,
+            content: content.into(),
+            account_id: account.map(|a| a.id),
+            account_name: account.map(|a| a.name.clone()),
+        })
+    }
+
+    pub fn messages(&self, chat_id: i64) -> Result<Vec<Message>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, chat_id, role, content, account_id, account_name
+             FROM messages WHERE chat_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![chat_id], |r| {
+            Ok(Message {
+                id: r.get(0)?,
+                chat_id: r.get(1)?,
+                role: Role::parse(&r.get::<_, String>(2)?),
+                content: r.get(3)?,
+                account_id: r.get(4)?,
+                account_name: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Remember the CLI session id for this chat on this account (for `--resume`).
+    /// CLI sessions belong to the working directory they ran in, so it is recorded too.
+    pub fn set_session(
+        &self,
+        chat_id: i64,
+        account_id: i64,
+        session_id: &str,
+        cwd: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chat_sessions (chat_id, account_id, session_id, cwd)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(chat_id, account_id)
+             DO UPDATE SET session_id = excluded.session_id, cwd = excluded.cwd",
+            params![chat_id, account_id, session_id, cwd],
+        )?;
+        Ok(())
+    }
+
+    /// The session id, only if it was recorded for the same working directory.
+    pub fn get_session(&self, chat_id: i64, account_id: i64, cwd: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id FROM chat_sessions
+             WHERE chat_id = ?1 AND account_id = ?2 AND cwd = ?3",
+        )?;
+        let mut rows = stmt.query(params![chat_id, account_id, cwd])?;
+        Ok(match rows.next()? {
+            Some(r) => Some(r.get(0)?),
+            None => None,
+        })
+    }
+
+    pub fn set_usage(&self, u: &UsageRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO account_usage
+               (account_id, five_hour, seven_day, five_hour_resets_at, seven_day_resets_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id) DO UPDATE SET
+               five_hour = excluded.five_hour, seven_day = excluded.seven_day,
+               five_hour_resets_at = excluded.five_hour_resets_at,
+               seven_day_resets_at = excluded.seven_day_resets_at,
+               status = excluded.status",
+            params![
+                u.account_id,
+                u.five_hour,
+                u.seven_day,
+                u.five_hour_resets_at,
+                u.seven_day_resets_at,
+                u.status
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_usage(&self) -> Result<Vec<UsageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, five_hour, seven_day, five_hour_resets_at,
+                    seven_day_resets_at, status FROM account_usage",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(UsageRecord {
+                account_id: r.get(0)?,
+                five_hour: r.get(1)?,
+                seven_day: r.get(2)?,
+                five_hour_resets_at: r.get(3)?,
+                seven_day_resets_at: r.get(4)?,
+                status: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn remove_account(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Saves a manually added SSH host (`user@host[:port]`; never a secret). Returns its id.
+    pub fn add_ssh_host(&self, target: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO ssh_hosts (target) VALUES (?1)",
+            params![target],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Manually added SSH hosts as `(id, target)`, oldest first.
+    pub fn list_ssh_hosts(&self) -> Result<Vec<(i64, String)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, target FROM ssh_hosts ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn remove_ssh_host(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM ssh_hosts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_hosts_crud_and_unique() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db.add_ssh_host("me@h:22").unwrap();
+        assert!(db.add_ssh_host("me@h:22").is_err());
+        assert_eq!(
+            db.list_ssh_hosts().unwrap(),
+            vec![(id, "me@h:22".to_string())]
+        );
+        db.remove_ssh_host(id).unwrap();
+        assert!(db.list_ssh_hosts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn provider_round_trips() {
+        let db = Db::open_in_memory().unwrap();
+        db.add_account("c", Provider::Cursor, "/x/c").unwrap();
+        assert_eq!(db.list_accounts().unwrap()[0].provider, Provider::Cursor);
+    }
+
+    #[test]
+    fn add_list_remove() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_account("work", Provider::Claude, "/x/1").unwrap();
+        db.add_account("home", Provider::Claude, "/x/2").unwrap();
+        assert_eq!(db.list_accounts().unwrap().len(), 2);
+        db.remove_account(a.id).unwrap();
+        let left = db.list_accounts().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name, "home");
+    }
+
+    #[test]
+    fn chat_history_spans_accounts() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_account("a", Provider::Claude, "/x/1").unwrap();
+        let b = db.add_account("b", Provider::Claude, "/x/2").unwrap();
+        let chat = db.create_chat("hello").unwrap();
+        db.add_message(chat.id, Role::User, "q1", None).unwrap();
+        db.add_message(chat.id, Role::Assistant, "a1", Some(&a))
+            .unwrap();
+        db.add_message(chat.id, Role::User, "q2", None).unwrap();
+        db.add_message(chat.id, Role::Assistant, "a2", Some(&b))
+            .unwrap();
+        let msgs = db.messages(chat.id).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[1].account_name.as_deref(), Some("a"));
+        assert_eq!(msgs[3].account_id, Some(b.id));
+    }
+
+    #[test]
+    fn removing_account_keeps_messages() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_account("a", Provider::Claude, "/x/1").unwrap();
+        let chat = db.create_chat("t").unwrap();
+        db.add_message(chat.id, Role::Assistant, "hi", Some(&a))
+            .unwrap();
+        db.set_session(chat.id, a.id, "s1", "/w").unwrap();
+        db.remove_account(a.id).unwrap();
+        let msgs = db.messages(chat.id).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].account_id, None);
+        assert_eq!(msgs[0].account_name.as_deref(), Some("a"));
+        assert_eq!(db.get_session(chat.id, a.id, "/w").unwrap(), None);
+    }
+
+    #[test]
+    fn sessions_upsert_and_chat_delete_cascades() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_account("a", Provider::Claude, "/x/1").unwrap();
+        let chat = db.create_chat("t").unwrap();
+        db.set_session(chat.id, a.id, "s1", "/w").unwrap();
+        db.set_session(chat.id, a.id, "s2", "/w").unwrap();
+        assert_eq!(
+            db.get_session(chat.id, a.id, "/w").unwrap().as_deref(),
+            Some("s2")
+        );
+        db.add_message(chat.id, Role::User, "q", None).unwrap();
+        db.delete_chat(chat.id).unwrap();
+        assert!(db.messages(chat.id).unwrap().is_empty());
+        assert!(db.list_chats().unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_matches_title_and_content_and_escapes() {
+        let db = Db::open_in_memory().unwrap();
+        let c1 = db.create_chat("Rust lifetimes").unwrap();
+        let c2 = db.create_chat("Other").unwrap();
+        db.add_message(c2.id, Role::User, "100% sure about snake_case", None)
+            .unwrap();
+        let ids = |q: &str| -> Vec<i64> {
+            db.search_chats(q)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        assert_eq!(ids("LIFETIME"), vec![c1.id]);
+        assert_eq!(ids("snake_case"), vec![c2.id]);
+        assert_eq!(ids("100%"), vec![c2.id]);
+        assert!(ids("%").len() == 1, "a lone % must not match everything");
+        assert!(ids("nothing here").is_empty());
+    }
+
+    #[test]
+    fn usage_upserts_and_notes_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_account("a", Provider::Claude, "/x/1").unwrap();
+        let mut u = UsageRecord {
+            account_id: a.id,
+            five_hour: Some(0.1),
+            seven_day: Some(0.5),
+            five_hour_resets_at: Some(100),
+            seven_day_resets_at: Some(200),
+            status: "allowed".into(),
+        };
+        db.set_usage(&u).unwrap();
+        u.five_hour = Some(0.9);
+        db.set_usage(&u).unwrap();
+        assert_eq!(db.list_usage().unwrap(), vec![u]);
+
+        let chat = db.create_chat("t").unwrap();
+        db.add_message(chat.id, Role::Note, "switched", None)
+            .unwrap();
+        assert_eq!(db.messages(chat.id).unwrap()[0].role, Role::Note);
+        db.remove_account(a.id).unwrap();
+        assert!(db.list_usage().unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_only_resumes_in_same_cwd() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_account("a", Provider::Claude, "/x/1").unwrap();
+        let chat = db.create_chat("t").unwrap();
+        db.set_session(chat.id, a.id, "s1", "/w1").unwrap();
+        assert_eq!(
+            db.get_session(chat.id, a.id, "/w1").unwrap().as_deref(),
+            Some("s1")
+        );
+        assert_eq!(db.get_session(chat.id, a.id, "/w2").unwrap(), None);
+    }
+
+    #[test]
+    fn skill_toggles_per_account() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_account("a", Provider::Claude, "/x/1").unwrap();
+        let b = db.add_account("b", Provider::Claude, "/x/2").unwrap();
+        assert!(db.disabled_skills(a.id).unwrap().is_empty());
+        db.set_skill_enabled(a.id, "lang-go", false).unwrap();
+        db.set_skill_enabled(a.id, "lang-go", false).unwrap();
+        db.set_skill_enabled(a.id, "lang-rust", false).unwrap();
+        assert_eq!(db.disabled_skills(a.id).unwrap(), ["lang-go", "lang-rust"]);
+        assert!(db.disabled_skills(b.id).unwrap().is_empty());
+        db.set_skill_enabled(a.id, "lang-go", true).unwrap();
+        assert_eq!(db.disabled_skills(a.id).unwrap(), ["lang-rust"]);
+        db.remove_account(a.id).unwrap();
+        assert!(db.disabled_skills(a.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.get_setting("k").unwrap(), None);
+        db.set_setting("k", "v1").unwrap();
+        db.set_setting("k", "v2").unwrap();
+        assert_eq!(db.get_setting("k").unwrap().as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn migrates_old_chat_sessions_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                provider TEXT NOT NULL, dir TEXT NOT NULL UNIQUE);
+             CREATE TABLE chats (id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE chat_sessions (
+                chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL, PRIMARY KEY (chat_id, account_id));",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let a = db.add_account("a", Provider::Claude, "/x").unwrap();
+        let chat = db.create_chat("t").unwrap();
+        db.set_session(chat.id, a.id, "s", "/w").unwrap();
+        assert_eq!(
+            db.get_session(chat.id, a.id, "/w").unwrap().as_deref(),
+            Some("s")
+        );
+    }
+
+    #[test]
+    fn duplicate_dir_rejected() {
+        let db = Db::open_in_memory().unwrap();
+        db.add_account("a", Provider::Claude, "/x").unwrap();
+        assert!(db.add_account("b", Provider::Claude, "/x").is_err());
+    }
+}

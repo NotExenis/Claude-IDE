@@ -1,0 +1,21 @@
+id = "example.hello"
+name = "Hello Example"
+version = "0.1.0"
+author = "claude-ide"
+license = "MIT"
+api = 1
+description = "A tiny extension: a warm theme, Rust snippets, completions and three commands."
+
+[contributes]
+themes = [{ name = "Hello Dark", file = "themes/hello-dark.json" }]
+snippets = [{ language = "rust", file = "snippets/rust.json" }]
+completions = { languages = ["rust"] }
+commands = [
+  { id = "example.hello.say", title = "Hello: say hello", menus = ["palette"] },
+  { id = "example.hello.stamp", title = "Hello: insert a review stamp", menus = ["palette"] },
+  { id = "example.hello.note", title = "Hello: write HELLO.txt here", menus = ["explorer"], when = "dir" },
+]
+
+[wasm]
+module = "ext.wasm"
+permissions = ["ui.notify", "editor.edit", "workspace.write", "completions", "commands"]

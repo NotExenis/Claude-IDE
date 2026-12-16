@@ -1,0 +1,41 @@
+name: Release build
+
+# Builds binaries for the three systems when a version tag is pushed, and collects the third-party
+# license texts that must accompany them. Signing/notarization is not set up yet.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p ui
+      - name: Third-party licenses
+        run: python3 scripts/third-party-licenses.py > THIRD_PARTY_LICENSES.txt
+        shell: bash
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir dist
+          cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.txt dist/
+          if [ "$RUNNER_OS" = "Windows" ]; then cp target/release/ui.exe dist/; else cp target/release/ui dist/; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.os }}
+          path: dist

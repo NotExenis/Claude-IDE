@@ -1,0 +1,9 @@
+{"type": "system", "subtype": "init", "session_id": "00000000-0000-0000-0000-000000000000"}
+{"type": "stream_event", "event": {"type": "message_start"}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 50}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": null}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Hello there"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": ", friend!"}}}
+{"type": "stream_event", "event": {"type": "message_stop"}}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1797393000, "rateLimitType": "five_hour", "overageStatus": "rejected", "overageDisabledReason": "org_level_disabled", "isUsingOverage": false, "unifiedWindows": {"five_hour": {"utilization": 0.02, "resetsAt": 1797393000, "status": "allowed"}, "seven_day": {"utilization": 0.55, "resetsAt": 1797609600, "status": "allowed"}}}, "session_id": "00000000-0000-0000-0000-000000000000"}
+{"type": "result", "subtype": "success", "is_error": false, "result": "Hello there, friend!", "total_cost_usd": 0.1199408, "session_id": "00000000-0000-0000-0000-000000000000"}

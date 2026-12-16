@@ -1,0 +1,649 @@
+//! Chat logic: sending, resuming vs. replaying, agent events, retry.
+use super::{ActiveRun, ChangeRow, Screen, Status, ToolCard, Workbench};
+use crate::bridge;
+use agents::transcript::{self, Speaker, Turn};
+use agents::{AgentEvent, RunRequest};
+use gpui_kit::*;
+use std::path::PathBuf;
+use store::{Account, Message as ChatMessage, Provider, Role, UsageRecord};
+
+impl Workbench {
+    pub(crate) fn refresh_chats(&mut self, cx: &mut Context<Self>) {
+        let q = self.search_input.read(cx).value().trim().to_string();
+        self.chats = if q.is_empty() {
+            self.db.list_chats()
+        } else {
+            self.db.search_chats(&q)
+        }
+        .unwrap_or_default();
+        cx.notify();
+    }
+
+    pub(crate) fn reload_messages(&mut self) {
+        self.messages = match self.current {
+            Some(id) => self.db.messages(id).unwrap_or_default(),
+            None => Vec::new(),
+        };
+    }
+
+    pub(crate) fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.current = None;
+        self.messages.clear();
+        self.screen = Screen::Workbench;
+        self.notice.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn select_chat(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.current = Some(id);
+        self.screen = Screen::Workbench;
+        self.notice.clear();
+        self.reload_messages();
+        // Default the picker to whichever account answered last.
+        let last = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .and_then(|m| m.account_id);
+        if let Some(a) = last {
+            if self
+                .accounts
+                .iter()
+                .any(|r| r.account.id == a && r.status == Status::Ready)
+            {
+                self.selected = Some(a);
+            }
+        }
+        self.scroll_chat_to_end(window);
+        cx.notify();
+    }
+
+    pub(crate) fn delete_chat(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.run.as_ref().is_some_and(|r| r.chat_id == id) {
+            self.run = None;
+        }
+        let _ = self.db.delete_chat(id);
+        if self.current == Some(id) {
+            self.current = None;
+            self.messages.clear();
+        }
+        self.refresh_chats(cx);
+    }
+
+    /// Why a `/skill` message cannot run on this account, if it cannot.
+    fn skill_problem(&self, text: &str, account: &Account) -> Option<String> {
+        let (skill, _) = skills::find_invocation(&self.library, text)?;
+        (!self.skill_enabled(account.id, &skill.name)).then(|| {
+            format!(
+                "“/{}” is turned off for “{}”. Turn it on under Skills, or pick another account.",
+                skill.name, account.name
+            )
+        })
+    }
+
+    /// Where the CLI runs: the open local workspace, the sshfs mount of a remote
+    /// one (once mounted), else a private scratch folder.
+    pub(crate) fn agent_cwd(&self) -> PathBuf {
+        match (&self.workspace, &self.remote) {
+            (Some(w), None) => w.clone(),
+            (Some(_), Some(_)) => self
+                .current_mount()
+                .map(|m| m.path.clone())
+                .unwrap_or_else(|| self.root.join("scratch")),
+            _ => self.root.join("scratch"),
+        }
+    }
+
+    /// Saves the open chat as a Markdown file the user picks.
+    pub(crate) fn export_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.current else {
+            return;
+        };
+        let title = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "chat".into());
+        let markdown = crate::export::chat_to_markdown(&title, &self.messages);
+        let dir = std::env::home_dir().unwrap_or_else(|| self.root.clone());
+        let rx = cx.prompt_for_new_path(&dir, Some(&crate::export::export_file_name(&title)));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let p = path.clone();
+            let res = bridge::run(async move {
+                tokio::fs::write(&p, markdown)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .and_then(|r| r);
+            this.update(cx, |this, cx| {
+                this.notice = match res {
+                    Ok(()) => format!("Chat saved to {}", path.display()),
+                    Err(e) => format!("Could not save the chat: {e}"),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn scroll_chat_to_end(&self, window: &mut Window) {
+        let handle = self.chat_scroll.clone();
+        window.on_next_frame(move |window, _| {
+            handle.scroll_to_bottom();
+            window.on_next_frame(move |_, _| handle.scroll_to_bottom());
+        });
+    }
+
+    fn near_bottom(&self) -> bool {
+        let max = self.chat_scroll.max_offset().y;
+        let off = -self.chat_scroll.offset().y;
+        max <= px(0.) || off >= max - px(60.)
+    }
+
+    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() || self.run.is_some() || self.mounting {
+            return;
+        }
+        let Some(row) = self
+            .selected
+            .and_then(|id| self.accounts.iter().find(|r| r.account.id == id))
+        else {
+            self.notice = "Pick an account first (add one under Accounts).".into();
+            cx.notify();
+            return;
+        };
+        if row.status != Status::Ready {
+            self.notice = format!("“{}” is not signed in.", row.account.name);
+            cx.notify();
+            return;
+        }
+        let account = row.account.clone();
+        if let Some(msg) = self.skill_problem(&text, &account) {
+            self.notice = msg;
+            cx.notify();
+            return;
+        }
+
+        let chat_id = match self.current {
+            Some(id) => id,
+            None => match self.db.create_chat(&title_from(&text)) {
+                Ok(chat) => {
+                    self.current = Some(chat.id);
+                    chat.id
+                }
+                Err(e) => {
+                    self.notice = format!("Could not create chat: {e}");
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+
+        let prior = self.messages.clone();
+        self.note_if_switched(chat_id, &prior, &account);
+        match self.db.add_message(chat_id, Role::User, &text, None) {
+            Ok(m) => self.messages.push(m),
+            Err(e) => {
+                self.notice = format!("Could not save message: {e}");
+                cx.notify();
+                return;
+            }
+        }
+        self.chat_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.notice.clear();
+        self.start_turn(chat_id, text, account, prior, window, cx);
+    }
+
+    /// Re-runs the last, unanswered user message on another ready account.
+    pub(crate) fn retry_on(
+        &mut self,
+        account_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(chat_id), None, false) = (self.current, &self.run, self.mounting) else {
+            return;
+        };
+        let Some(last) = self.messages.last().filter(|m| m.role == Role::User) else {
+            return;
+        };
+        let text = last.content.clone();
+        let Some(row) = self
+            .accounts
+            .iter()
+            .find(|r| r.account.id == account_id && r.status == Status::Ready)
+        else {
+            return;
+        };
+        let account = row.account.clone();
+        if let Some(msg) = self.skill_problem(&text, &account) {
+            self.notice = msg;
+            cx.notify();
+            return;
+        }
+        let prior: Vec<ChatMessage> = self.messages[..self.messages.len() - 1].to_vec();
+        self.selected = Some(account.id);
+        self.notice.clear();
+        self.note_if_switched(chat_id, &prior, &account);
+        self.start_turn(chat_id, text, account, prior, window, cx);
+    }
+
+    /// Records a visible marker in the history when the chat moves to another account.
+    fn note_if_switched(&mut self, chat_id: i64, prior: &[ChatMessage], account: &Account) {
+        let Some(last) = prior.iter().rev().find(|m| m.role == Role::Assistant) else {
+            return;
+        };
+        if last.account_id == Some(account.id) {
+            return;
+        }
+        let from = last.account_name.as_deref().unwrap_or("a removed account");
+        let note = format!("Continued on “{}” (previously “{from}”)", account.name);
+        if let Ok(m) = self.db.add_message(chat_id, Role::Note, &note, None) {
+            self.messages.push(m);
+        }
+    }
+
+    /// Starts the CLI for one turn. `prior` is the history before this message.
+    pub(crate) fn start_turn(
+        &mut self,
+        chat_id: i64,
+        text: String,
+        account: Account,
+        prior: Vec<ChatMessage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // On a remote folder the CLI works inside an sshfs mount of it.
+        if self.remote.is_some() && self.current_mount().is_none() {
+            self.mount_then(chat_id, text, account, prior, window, cx);
+            return;
+        }
+        // Resume the CLI session only if this account gave the last reply, so no
+        // turns from another account are missing. Otherwise replay a condensed
+        // transcript of our own history into a fresh session.
+        let continues_here = prior
+            .iter()
+            .rev()
+            .find(|m| !matches!(m.role, Role::Note | Role::Tool))
+            .is_some_and(|m| m.role == Role::Assistant && m.account_id == Some(account.id));
+        let cwd = self.agent_cwd();
+        let resume = if continues_here {
+            self.db
+                .get_session(chat_id, account.id, &cwd.to_string_lossy())
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let turns = turns_of(&prior);
+        // Cursor has no per-account skills folder here, so skills are always inlined.
+        let inline_skills = account.provider == Provider::Cursor;
+        let prompt = if resume.is_some() || turns.is_empty() {
+            if inline_skills {
+                skills::expand_invocation(&self.library, &text).unwrap_or(text)
+            } else {
+                text
+            }
+        } else {
+            // A `/skill` message can only start a prompt, so inline the skill text instead.
+            let message = skills::expand_invocation(&self.library, &text).unwrap_or(text);
+            let budget = transcript::Budget {
+                recent_chars: self.settings.int("transcript_chars") as usize,
+                ..transcript::Budget::default()
+            };
+            transcript::build_prompt(&turns, &message, &budget)
+        };
+        let provider = account.provider;
+        let req = RunRequest {
+            config_dir: PathBuf::from(&account.dir),
+            prompt,
+            resume,
+            cwd: Some(cwd.clone()),
+            allow_edits: self.allow_edits,
+            allowed_tools: self.settings.allowed_tools.clone(),
+            allow_shell: self.settings.bool("cursor_shell"),
+            instructions: self.settings.text("agent_instructions"),
+            model: (account.provider == Provider::Cursor)
+                .then(|| self.cursor_model.clone())
+                .flatten(),
+        };
+        self.changes.clear();
+        self.changes_chat = Some(chat_id);
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let started = {
+                let _guard = bridge::enter();
+                crate::provider::start(provider, req)
+            };
+            match started {
+                Ok(mut run) => {
+                    while let Some(ev) = run.recv().await {
+                        let alive = this
+                            .update_in(cx, |this, window, cx| {
+                                this.on_agent_event(chat_id, ev, window, cx)
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    this.update_in(cx, |this, window, cx| {
+                        let ev =
+                            AgentEvent::Error(format!("could not start {}: {e}", provider.label()));
+                        this.on_agent_event(chat_id, ev, window, cx)
+                    })
+                    .ok();
+                }
+            }
+        });
+        self.run = Some(ActiveRun {
+            chat_id,
+            account,
+            buf: String::new(),
+            session_id: None,
+            cwd,
+            tools: Vec::new(),
+            _task: task,
+        });
+        self.refresh_chats(cx);
+        self.scroll_chat_to_end(window);
+        cx.notify();
+    }
+
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.take() {
+            self.save_tools(run.chat_id, &run.tools);
+            if !run.buf.is_empty() {
+                let content = format!("{}\n\n[stopped]", run.buf);
+                self.save_assistant(run.chat_id, &run.account, &content, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stores finished tool calls in the history as compact cards.
+    fn save_tools(&mut self, chat_id: i64, tools: &[ToolCard]) {
+        for t in tools {
+            let mark = if t.ok == Some(false) { " (failed)" } else { "" };
+            let line = format!("{}{mark}", t.summary);
+            if let Ok(m) = self.db.add_message(chat_id, Role::Tool, &line, None) {
+                if self.current == Some(chat_id) {
+                    self.messages.push(m);
+                }
+            }
+        }
+    }
+
+    fn save_assistant(
+        &mut self,
+        chat_id: i64,
+        account: &Account,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .db
+            .add_message(chat_id, Role::Assistant, content, Some(account))
+        {
+            Ok(m) => {
+                if self.current == Some(chat_id) {
+                    self.messages.push(m);
+                }
+                self.refresh_chats(cx);
+            }
+            Err(e) => self.notice = format!("Could not save reply: {e}"),
+        }
+    }
+
+    pub(crate) fn on_agent_event(
+        &mut self,
+        chat_id: i64,
+        ev: AgentEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let follow = self.near_bottom();
+        let mount_pair = self.mount.as_ref().map(|m| {
+            (
+                m.path.to_string_lossy().into_owned(),
+                m.remote_root.to_string_lossy().into_owned(),
+            )
+        });
+        let Some(run) = self.run.as_mut().filter(|r| r.chat_id == chat_id) else {
+            return;
+        };
+        match ev {
+            AgentEvent::Started { session_id } => run.session_id = Some(session_id),
+            AgentEvent::TextDelta(t) => run.buf.push_str(&t),
+            AgentEvent::ToolUse { id, summary, .. } => {
+                let summary = mount_text(&mount_pair, &summary);
+                if run.tools.iter().all(|t| t.id != id) {
+                    run.tools.push(ToolCard {
+                        id,
+                        summary,
+                        ok: None,
+                    });
+                }
+            }
+            AgentEvent::ToolResult {
+                id,
+                is_error,
+                change,
+            } => {
+                if let Some(t) = run.tools.iter_mut().find(|t| t.id == id) {
+                    t.ok = Some(!is_error);
+                }
+                if let Some(change) = change {
+                    self.apply_change(change, window, cx);
+                }
+            }
+            AgentEvent::Usage(u) => {
+                let id = run.account.id;
+                let rec = UsageRecord {
+                    account_id: id,
+                    five_hour: u.five_hour,
+                    seven_day: u.seven_day,
+                    five_hour_resets_at: u.five_hour_resets_at,
+                    seven_day_resets_at: u.seven_day_resets_at,
+                    status: u.status,
+                };
+                let _ = self.db.set_usage(&rec);
+                if let Some(r) = self.accounts.iter_mut().find(|r| r.account.id == id) {
+                    r.usage = Some(rec);
+                }
+            }
+            AgentEvent::Done {
+                text,
+                is_error,
+                session_id,
+                ..
+            } => {
+                let Some(run) = self.run.take() else { return };
+                self.save_tools(chat_id, &run.tools);
+                if is_error {
+                    self.notice = if text.is_empty() {
+                        "The assistant reported an error.".into()
+                    } else {
+                        text
+                    };
+                } else {
+                    let content = if text.is_empty() { run.buf } else { text };
+                    self.save_assistant(chat_id, &run.account, &content, cx);
+                    if let Some(sid) = session_id.or(run.session_id) {
+                        let cwd = run.cwd.to_string_lossy();
+                        let _ = self.db.set_session(chat_id, run.account.id, &sid, &cwd);
+                    }
+                }
+            }
+            AgentEvent::Error(e) => {
+                if let Some(run) = self.run.take() {
+                    self.save_tools(chat_id, &run.tools);
+                }
+                self.notice = e;
+            }
+        }
+        if follow {
+            self.scroll_chat_to_end(window);
+        }
+        cx.notify();
+    }
+
+    // ---- agent changes ----
+
+    fn apply_change(
+        &mut self,
+        change: agents::FileChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut change = change;
+        change.path = self.agent_to_workspace(&change.path);
+        let path = change.path.clone();
+        match self.changes.iter_mut().find(|c| c.path == path) {
+            Some(row) => {
+                row.diff.extend(change.diff);
+                row.reverted = false;
+            }
+            None => self.changes.push(ChangeRow {
+                path: path.clone(),
+                original: change.original,
+                diff: change.diff,
+                show_diff: false,
+                reverted: false,
+            }),
+        }
+        self.refresh_after_disk_change(&path, window, cx);
+    }
+
+    pub(crate) fn revert_change(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.changes.get(i).filter(|c| !c.reverted) else {
+            return;
+        };
+        if self.tabs.iter().any(|t| t.path == row.path && t.dirty) {
+            self.editor_notice = format!(
+                "Save or discard your edits to “{}” before reverting the agent's change.",
+                super::files::file_name(&row.path)
+            );
+            cx.notify();
+            return;
+        }
+        let (path, original) = (row.path.clone(), row.original.clone());
+        let remote = self.remote.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let p = path.clone();
+            let res = bridge::run(async move {
+                if let Some(r) = remote {
+                    let ps = p.to_string_lossy().into_owned();
+                    return match original {
+                        Some(text) => r.write_file(&ps, text.as_bytes(), None).await.map(|_| ()),
+                        None => r.delete(&ps).await,
+                    }
+                    .map_err(|e| e.to_string());
+                }
+                match original {
+                    Some(text) => crate::workspace::save_file(&p, &text).await,
+                    None => tokio::fs::remove_file(&p).await,
+                }
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .and_then(|r| r);
+            this.update_in(cx, |this, window, cx| match res {
+                Ok(()) => {
+                    if let Some(c) = this.changes.iter_mut().find(|c| c.path == path) {
+                        c.reverted = true;
+                        c.show_diff = false;
+                    }
+                    this.editor_notice.clear();
+                    this.refresh_after_disk_change(&path, window, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.editor_notice =
+                        format!("Could not revert {}: {e}", super::files::file_name(&path));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+/// Shows server paths instead of mount paths in a line of agent output.
+fn mount_text(pair: &Option<(String, String)>, s: &str) -> String {
+    match pair {
+        Some((mount, root)) => s.replace(mount.as_str(), root),
+        None => s.to_string(),
+    }
+}
+
+/// User and assistant turns for the transcript builder (notes and tools are skipped).
+pub(crate) fn turns_of(msgs: &[ChatMessage]) -> Vec<Turn> {
+    msgs.iter()
+        .filter_map(|m| {
+            let speaker = match m.role {
+                Role::User => Speaker::User,
+                Role::Assistant => Speaker::Assistant,
+                Role::Note | Role::Tool => return None,
+            };
+            Some(Turn {
+                speaker,
+                text: m.content.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn title_from(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut t: String = line.chars().take(40).collect();
+    if line.chars().count() > 40 {
+        t.push('…');
+    }
+    t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: Role, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: 0,
+            chat_id: 1,
+            role,
+            content: content.into(),
+            account_id: None,
+            account_name: None,
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn notes_and_tools_are_not_replayed() {
+        let turns = turns_of(&[
+            msg(Role::User, "hi"),
+            msg(Role::Note, "Continued on b"),
+            msg(Role::Tool, "Read a.txt"),
+            msg(Role::Assistant, "hello"),
+        ]);
+        assert_eq!(turns.len(), 2);
+    }
+
+    #[core::prelude::v1::test]
+    fn titles_are_truncated() {
+        assert_eq!(title_from("short"), "short");
+        assert_eq!(title_from(&"x".repeat(60)).chars().count(), 41);
+    }
+}

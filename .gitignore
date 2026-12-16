@@ -1,0 +1,24 @@
+# build output
+target/
+extensions-sdk/target/
+
+# local-only files: personal notes, session workflow, tool settings, scratch
+/HANDOFF.md
+/docs/PLAN.md
+/.claude/
+/scratch/
+
+# generated at release time (scripts/third-party-licenses.py)
+/THIRD_PARTY_LICENSES.txt
+
+# editors and operating systems
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# local databases and secrets must never be committed
+*.db
+*.sqlite
+.env

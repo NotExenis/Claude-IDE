@@ -1,0 +1,349 @@
+//! Creating, renaming and deleting (to the trash) files and folders from the tree.
+use super::files::file_name;
+use super::{FsKind, FsPrompt, SidebarMode, Workbench};
+use crate::bridge;
+use gpui_kit::component::button::*;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::*;
+use gpui_kit::*;
+use std::path::Path;
+
+/// A file or folder name typed by the user: one path component, nothing sneaky.
+pub(crate) fn validate_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        Err("Enter a name.")
+    } else if name == "." || name == ".." {
+        Err("That name is not allowed.")
+    } else if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        Err("A name cannot contain slashes.")
+    } else {
+        Ok(())
+    }
+}
+
+impl Workbench {
+    /// After `from` moved to `to`: open tabs and expanded folders follow it.
+    pub(crate) fn retarget_paths(&mut self, from: &Path, to: &Path) {
+        for t in &mut self.tabs {
+            if let Ok(rest) = t.path.strip_prefix(from) {
+                t.path = to.join(rest);
+            }
+        }
+        self.expanded = self
+            .expanded
+            .iter()
+            .map(|e| match e.strip_prefix(from) {
+                Ok(rest) => to.join(rest),
+                Err(_) => e.clone(),
+            })
+            .collect();
+    }
+
+    pub(crate) fn begin_fs(&mut self, kind: FsKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.clone() else {
+            self.editor_notice = "Open a folder first.".into();
+            cx.notify();
+            return;
+        };
+        let sel = self.tree_selected.clone();
+        let base = match &sel {
+            Some(p) if self.path_is_dir(p) => p.clone(),
+            Some(p) => p
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| root.clone()),
+            None => root.clone(),
+        };
+        let existing = sel.filter(|p| *p != root);
+        let prompt = match kind {
+            FsKind::NewFile => FsPrompt::NewFile { dir: base },
+            FsKind::NewFolder => FsPrompt::NewFolder { dir: base },
+            FsKind::Rename | FsKind::Delete => {
+                let Some(path) = existing else {
+                    self.editor_notice = "Select a file or folder in the tree first.".into();
+                    cx.notify();
+                    return;
+                };
+                if matches!(kind, FsKind::Rename) {
+                    FsPrompt::Rename { path }
+                } else {
+                    FsPrompt::Delete { path }
+                }
+            }
+        };
+        let initial = match &prompt {
+            FsPrompt::Rename { path } => file_name(path),
+            _ => String::new(),
+        };
+        self.fs_input
+            .update(cx, |s, cx| s.set_value(initial, window, cx));
+        if !matches!(prompt, FsPrompt::Delete { .. }) {
+            self.fs_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+        self.fs_prompt = Some(prompt);
+        self.sidebar = SidebarMode::Files;
+        self.editor_notice.clear();
+        // Local deletes go to the trash and can skip the question (a server delete never does).
+        if matches!(self.fs_prompt, Some(FsPrompt::Delete { .. }))
+            && self.remote.is_none()
+            && !self.settings.bool("confirm_delete")
+        {
+            self.confirm_fs(window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_fs(&mut self, cx: &mut Context<Self>) {
+        self.fs_prompt = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_fs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.fs_prompt.clone() else {
+            return;
+        };
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let name = self.fs_input.read(cx).value().trim().to_string();
+        let fail = |this: &mut Self, msg: String, cx: &mut Context<Self>| {
+            this.editor_notice = msg;
+            cx.notify();
+        };
+
+        match prompt {
+            FsPrompt::NewFile { dir } | FsPrompt::NewFolder { dir } => {
+                if let Err(e) = validate_name(&name) {
+                    return fail(self, e.into(), cx);
+                }
+                let is_file = matches!(self.fs_prompt, Some(FsPrompt::NewFile { .. }));
+                let path = dir.join(&name);
+                let p = path.clone();
+                let remote = self.remote.clone();
+                self.run_fs_op(
+                    window,
+                    cx,
+                    async move {
+                        if let Some(r) = remote {
+                            let ps = p.to_string_lossy().into_owned();
+                            return if is_file {
+                                r.create_file(&ps).await
+                            } else {
+                                r.create_dir(&ps).await
+                            }
+                            .map_err(|e| format!("Could not create “{}”: {e}", file_name(&p)));
+                        }
+                        if is_file {
+                            tokio::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&p)
+                                .await
+                                .map(|_| ())
+                        } else {
+                            tokio::fs::create_dir(&p).await
+                        }
+                        .map_err(|e| format!("Could not create “{}”: {e}", file_name(&p)))
+                    },
+                    move |this, window, cx| {
+                        this.expanded.insert(dir.clone());
+                        this.load_dir(dir.clone(), window, cx);
+                        this.tree_selected = Some(path.clone());
+                        if is_file {
+                            this.open_file(path.clone(), window, cx);
+                        }
+                    },
+                );
+            }
+            FsPrompt::Rename { path } => {
+                if let Err(e) = validate_name(&name) {
+                    return fail(self, e.into(), cx);
+                }
+                let Some(parent) = path.parent().map(Path::to_path_buf) else {
+                    return;
+                };
+                let to = parent.join(&name);
+                if to == path {
+                    return self.cancel_fs(cx);
+                }
+                let (from, dest) = (path.clone(), to.clone());
+                let remote = self.remote.clone();
+                self.run_fs_op(
+                    window,
+                    cx,
+                    async move {
+                        if let Some(r) = remote {
+                            return r
+                                .rename(&from.to_string_lossy(), &dest.to_string_lossy())
+                                .await
+                                .map_err(|e| format!("Could not rename: {e}"));
+                        }
+                        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+                            return Err(format!("“{}” already exists.", file_name(&dest)));
+                        }
+                        tokio::fs::rename(&from, &dest)
+                            .await
+                            .map_err(|e| format!("Could not rename: {e}"))
+                    },
+                    move |this, window, cx| {
+                        this.retarget_paths(&path, &to);
+                        this.tree_selected = Some(to.clone());
+                        this.load_dir(parent.clone(), window, cx);
+                    },
+                );
+            }
+            FsPrompt::Delete { path } => {
+                if path == root || !path.starts_with(&root) {
+                    return fail(self, "Refusing to delete that.".into(), cx);
+                }
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.dirty && t.path.starts_with(&path))
+                {
+                    return fail(
+                        self,
+                        "Save or close the unsaved files inside it first.".into(),
+                        cx,
+                    );
+                }
+                let p = path.clone();
+                let remote = self.remote.clone();
+                self.run_fs_op(
+                    window,
+                    cx,
+                    async move {
+                        if let Some(r) = remote {
+                            return r
+                                .delete(&p.to_string_lossy())
+                                .await
+                                .map_err(|e| format!("Could not delete: {e}"));
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            trash::delete(&p).map_err(|e| format!("Could not move to trash: {e}"))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                    },
+                    move |this, window, cx| {
+                        this.tabs.retain(|t| !t.path.starts_with(&path));
+                        this.active = this.active.min(this.tabs.len().saturating_sub(1));
+                        this.tree_selected = None;
+                        if let Some(parent) = path.parent() {
+                            this.load_dir(parent.to_path_buf(), window, cx);
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// Runs a filesystem operation off-thread; on success clears the prompt and runs `done`.
+    pub(crate) fn run_fs_op(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        op: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+        done: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let res = bridge::run(op).await.and_then(|r| r);
+            this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(()) => {
+                        this.fs_prompt = None;
+                        this.editor_notice.clear();
+                        done(this, window, cx);
+                    }
+                    Err(e) => {
+                        this.flag_if_lost(&e);
+                        this.editor_notice = e;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The inline prompt shown above the tree while an operation is pending.
+    pub(crate) fn view_fs_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.fs_prompt.as_ref()?;
+        let theme = cx.theme().clone();
+        let (title, confirm_label, needs_input) = match prompt {
+            FsPrompt::NewFile { dir } => {
+                (format!("New file in {}", file_name(dir)), "Create", true)
+            }
+            FsPrompt::NewFolder { dir } => {
+                (format!("New folder in {}", file_name(dir)), "Create", true)
+            }
+            FsPrompt::Rename { path } => (format!("Rename {}", file_name(path)), "Rename", true),
+            FsPrompt::Delete { path } if self.remote.is_some() => (
+                format!("Permanently delete “{}” on the server?", file_name(path)),
+                "Delete",
+                false,
+            ),
+            FsPrompt::Delete { path } => (
+                format!("Move “{}” to the trash?", file_name(path)),
+                "Move to trash",
+                false,
+            ),
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(title),
+            );
+        if needs_input {
+            col = col.child(Input::new(&self.fs_input));
+        }
+        let confirm = Button::new("fs-confirm")
+            .xsmall()
+            .label(confirm_label)
+            .on_click(cx.listener(|this, _, window, cx| this.confirm_fs(window, cx)));
+        let confirm = if needs_input {
+            confirm.primary()
+        } else {
+            confirm.danger()
+        };
+        Some(
+            col.child(
+                div().flex().gap_2().child(confirm).child(
+                    Button::new("fs-cancel")
+                        .xsmall()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _w, cx| this.cancel_fs(cx))),
+                ),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_name;
+
+    #[core::prelude::v1::test]
+    fn names_are_validated() {
+        assert!(validate_name("main.rs").is_ok());
+        assert!(validate_name(".gitignore").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name("..").is_err());
+        assert!(validate_name("a/b").is_err());
+        assert!(validate_name("a\\b").is_err());
+    }
+}

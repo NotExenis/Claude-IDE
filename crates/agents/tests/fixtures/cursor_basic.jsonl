@@ -1,0 +1,14 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/work","session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","model":"Auto","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Say hi in five words. Do not use tools."}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e"}
+{"type":"thinking","subtype":"delta","text":"The","session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960617}
+{"type":"thinking","subtype":"delta","text":" user wants me to say hi in five words, and explicitly not use tools.","session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960716}
+{"type":"thinking","subtype":"completed","session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" there"}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":","}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" nice"}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" to"}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" meet"}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"."}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","timestamp_ms":1797420960717}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello there, nice to meet."}]},"session_id":"120a5cbd-66da-4d8a-a772-be96880c043e"}
+{"type":"result","subtype":"success","duration_ms":3172,"duration_api_ms":3172,"is_error":false,"result":"Hello there, nice to meet.","session_id":"120a5cbd-66da-4d8a-a772-be96880c043e","request_id":"230fcab4-9dcc-4112-95f3-423eb4007c48","usage":{"inputTokens":11485,"outputTokens":45,"cacheReadTokens":5120,"cacheWriteTokens":0,"reasoningTokens":38}}

@@ -1,0 +1,5 @@
+{
+  "Print line": { "prefix": ["pl", "println"], "body": "println!(\"${1:message}\");", "description": "println! with a message" },
+  "Test function": { "prefix": "tfn", "body": ["#[test]", "fn ${1:name}() {", "    $0", "}"], "description": "A #[test] function" },
+  "Derive": { "prefix": "dd", "body": "#[derive(Debug, Clone, PartialEq)]", "description": "Common derives" }
+}

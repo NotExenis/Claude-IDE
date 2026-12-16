@@ -1,0 +1,95 @@
+# CLAUDE.md
+
+Guidance for AI coding assistants (and humans) working in this repository. If an untracked, local `HANDOFF.md` exists, read it at the start of a session and update it before you finish; it is a private notes file and is not part of the project.
+
+## Project
+
+A lightweight, clean-looking, native Rust code editor (VS Code-like) with a built-in AI chat panel. It lets you register **multiple paid accounts** (several Claude subscriptions, a Cursor subscription, openai), pick which one to use per chat, and keep **one shared chat history** across all of them.
+
+Core constraint: **no API keys and no direct calls to vendor HTTP APIs.** All AI access goes through the vendors' official CLIs run as subprocesses, each with its own isolated config/auth directory per account.
+
+## Stack (decided)
+
+- **Language:** Rust (stable, edition 2021 or newer).
+- **UI:** **gpui** via the `gpui-kit` crate (gpui + gpui-component: editor, markdown, tabs, resizable panes). Chosen over iced for polish and editor quality. **Requires a nightly toolchain**, pinned in `rust-toolchain.toml` (gpui 0.3 uses an unstable std feature). Do not switch UI frameworks again without asking.
+- **Async/process:** `tokio`, `tokio::process` for subprocess streams. `portable-pty` only if a CLI needs a real PTY.
+- **Storage:** `rusqlite` (bundled SQLite), single DB file in the platform data dir (`directories` crate).
+- **Serialization:** `serde`, `serde_json`.
+- **Errors/logging:** `thiserror` in libraries, `anyhow` in the app binary, `tracing` for logs.
+- **Terminal:** `portable-pty` + `vt100` in the `terminal` crate. **Later:** LSP via `lsp-types`.
+
+## Workspace layout
+
+```
+claude-ide/
+  Cargo.toml            # workspace
+  crates/
+    store/              # SQLite schema, migrations, accounts + chat history. No UI, no process code.
+    agents/             # AgentBackend trait + Claude and Cursor CLI adapters, event parsing. No UI.
+    remote/             # (M7, S1/S2 built) SSH hosts, connection multiplexing, remote file ops. No UI.
+    skills/             # skill parsing/validation, bundled skills (bundled/<name>/SKILL.md), folder import, per-account sync. No UI.
+    extensions/         # (M9) extension packages: manifest, install-time checks, sandboxed WASM runtime (wasmi), snippets/theme validation. No UI.
+    terminal/           # shell in a PTY (portable-pty) + VT emulator (vt100), snapshots of the screen. No UI.
+    ui/                 # gpui binary: the whole frontend (workbench views, editor, chat, accounts)
+  docs/PLAN.md          # roadmap and milestones
+  CLAUDE.md
+```
+
+Dependency direction: `ui -> extensions`, `ui -> agents`, `ui -> store`, `ui -> skills`, `ui -> terminal`. `agents` and `store` must never depend on gpui or any UI crate.
+
+## Architecture rules
+
+1. **App owns the history.** The SQLite DB is the source of truth for chats. CLI-native session IDs are stored as metadata only and are never relied on for continuity.
+2. **Account switch = new CLI session** seeded with a condensed transcript from our DB. Never assume a session can be resumed on another account or provider.
+3. **Account isolation:** each account has its own directory under the app data dir. Claude accounts run with `CLAUDE_CONFIG_DIR=<account dir>`. Cursor's login is stored in the system keyring and cannot be isolated by env vars (verified), so only one Cursor account is supported; `CURSOR_CONFIG_DIR` isolates settings only. Never share or copy credential files between accounts.
+4. **Credentials:** never read, parse, log, copy, or transmit OAuth tokens or credential files. Login is done by the user through the official CLI's own login flow. The app only launches the CLI with the right environment.
+5. **Provider abstraction:** everything provider-specific lives behind `trait AgentBackend` in `crates/agents`. It emits a provider-neutral `AgentEvent` stream (text delta, tool call, tool result, diff/edit, usage/rate-limit notice, error, done). The UI only sees `AgentEvent`.
+6. **CLI output is unstable.** Parse defensively: unknown event types are logged and ignored, never panic. Keep parsers isolated in one module per provider with fixture-based tests from recorded real output.
+7. **No automatic account rotation to evade rate limits.** Switching accounts is always an explicit user action. Do not build "auto-rotate on limit" without asking, as it may violate vendor terms.
+8. **UI thread never blocks.** All I/O (file, DB, subprocess) is async or on worker threads and reports back through gpui's `cx.spawn` / entity updates. The `agents` crate uses tokio: run a tokio runtime on its own thread and bridge events into gpui over a channel; never block gpui's executor on tokio and never call gpui from tokio threads.
+
+9. **SSH (M7):** use the system `ssh`/`sftp` binaries only. Never read, copy, store, or log private keys, passphrases, or passwords; never edit `known_hosts` or `~/.ssh/config` (read-only parsing is fine). Anything interactive (password, passphrase, host-key confirmation) happens in a real terminal pane, not in our own dialog. Remote saves must be atomic and conflict-checked.
+10. **Skills (M8):** a skill is a folder with `SKILL.md`. Bundled skills are written by us and embedded in the binary; do not copy third-party skill text without checking its license. Sync skills into each account's own config dir, track what the app installed, and never overwrite or delete anything it did not install. Imported skills are user-initiated and shown before they are enabled.
+11. **Extensions (M9):** extension code only ever runs as WebAssembly inside the `extensions` crate's sandbox (wasmi, fuel + memory limits, fresh instance per call). A module may import only the `ide` host functions, each gated by a permission the manifest declared and the user approved at install; the host re-checks on every call and applies effects (editor insert, file writes) itself, inside the open local folder only. No network, no processes, no WASI, ever. Never run extension code natively or load native libraries. Install-time checks (manifest, file allow-list, module import audit, content validation) and the SHA-256 re-check at load are security boundaries: keep them strict and covered by tests. Only manifest-referenced files are copied from an extension folder. `extensions-sdk/` is a separate workspace for `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`), not part of `cargo test --workspace`; its example's `ext.wasm` is committed because the crate's end-to-end tests run it (`extensions-sdk/build-example.sh` rebuilds it).
+
+## Dependencies added for extensions (justification)
+`wasmi` (WebAssembly interpreter: small, no JIT, fuel metering, validates modules; chosen over wasmtime for binary size and attack surface), `toml` (manifest), `sha2` (integrity hashes), `lsp-types` and `anyhow` for the UI (already in the tree through gpui-component; needed to implement its `CompletionProvider`), `serde_json` in ui (theme namespacing), `wat` as a dev-dependency (WebAssembly test modules in text form).
+
+## Code style
+
+- `cargo fmt` and `cargo clippy --all-targets -- -D warnings` must pass before finishing a task.
+- Prefer small modules and plain structs/enums over clever generics. No `unwrap()`/`expect()` outside tests and truly-impossible cases (comment why).
+- Keep dependencies minimal; justify any new crate in the PR/commit message and in the dependency list below. Watch binary size and compile time.
+- Public items in `store` and `agents` get doc comments. Do not add comments that restate the code.
+- UI: consistent spacing scale, one theme module, dark theme first, light theme second. No hardcoded colors outside `theme.rs`.
+
+## Testing
+
+- `store`: unit tests against in-memory SQLite, including migrations.
+- `agents`: parser tests using recorded fixtures in `crates/agents/tests/fixtures/`. Scrub any personal data (emails, paths, tokens) from fixtures before committing.
+- UI: keep logic in plain functions/methods that can be tested; do not unit-test rendering. In `ui` test modules write `#[core::prelude::v1::test]` (gpui-kit's glob import shadows `#[test]`).
+- Run: `cargo test --workspace`.
+
+## Privacy / safety
+
+- Treat users' emails, account names, and chat contents as private. Never put them in logs at info level or above, test fixtures, commit messages, or network requests.
+- The app makes no network calls of its own. Only the vendor CLIs talk to the network.
+
+## Commands
+
+```
+cargo run -p ui
+cargo test --workspace
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Session workflow
+
+1. Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` (and a local `HANDOFF.md` if you have one).
+2. Keep to the task; ask before expanding scope or changing a "decided" item above.
+3. Run the checks below before finishing, and update the docs your change touches.
+4. Do not commit unless asked.
+
+## Claude Code skills installed in this repo
+`.claude/skills/gpui-*` (11 skills from https://github.com/cnwzhu/gpui-skills at commit 393a3da, Apache-2.0: gpui-init, -fundamentals, -entities, -elements, -styling, -actions, -async, -patterns, -testing, -troubleshooting, -code-quality). Use them when writing gpui code. They are written for Zed-style projects: **in this repo follow this file instead where they differ** (use `cargo clippy --workspace --all-targets -- -D warnings`, not `./script/clippy`; we depend on `gpui-kit`, never on `gpui` directly; tests in `ui` use `#[core::prelude::v1::test]`). Skills are loaded when Claude Code starts, so restart the session after installing or updating them.

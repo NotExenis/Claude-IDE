@@ -1,0 +1,322 @@
+//! Account management: adding, signing in, status checks, removal.
+use super::{AccountRow, Screen, Status, Workbench};
+use crate::bridge;
+use crate::provider;
+use crate::widgets;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::*;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::*;
+use gpui_kit::*;
+use std::path::PathBuf;
+use store::Provider;
+
+impl Workbench {
+    pub(crate) fn check_all_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<(i64, Provider, PathBuf)> = self
+            .accounts
+            .iter()
+            .map(|r| {
+                (
+                    r.account.id,
+                    r.account.provider,
+                    PathBuf::from(&r.account.dir),
+                )
+            })
+            .collect();
+        for (id, provider, dir) in ids {
+            cx.spawn_in(window, async move |this, cx| {
+                let ok = bridge::run(async move { provider::is_logged_in(provider, &dir).await })
+                    .await
+                    .unwrap_or(false);
+                this.update(cx, |this, cx| this.set_status(id, ok, cx)).ok();
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn set_status(&mut self, id: i64, ok: bool, cx: &mut Context<Self>) {
+        if let Some(r) = self.accounts.iter_mut().find(|r| r.account.id == id) {
+            r.status = if ok { Status::Ready } else { Status::SignedOut };
+        }
+        if ok && self.selected.is_none() {
+            self.selected = Some(id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn add_account(
+        &mut self,
+        provider: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.name_input.read(cx).value().trim().to_string();
+        if name.is_empty() || self.busy_login.is_some() {
+            return;
+        }
+        if provider::single_account_only(provider)
+            && self.accounts.iter().any(|r| r.account.provider == provider)
+        {
+            self.notice = format!(
+                "{} keeps its login machine-wide, so only one {} account can be added.",
+                provider.label(),
+                provider.label()
+            );
+            cx.notify();
+            return;
+        }
+        let dir = self.root.join("accounts").join(unique_dir_name(&name));
+        match self.db.add_account(&name, provider, &dir.to_string_lossy()) {
+            Ok(account) => {
+                self.name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.notice.clear();
+                let id = account.id;
+                self.accounts.push(AccountRow {
+                    account,
+                    status: Status::SignedOut,
+                    usage: None,
+                });
+                self.login(id, window, cx);
+            }
+            Err(e) => self.notice = format!("Could not add account: {e}"),
+        }
+        cx.notify();
+    }
+
+    /// Runs the CLI's browser login for an account, then re-checks its status.
+    pub(crate) fn login(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy_login.is_some() {
+            return;
+        }
+        let Some(row) = self.accounts.iter().find(|r| r.account.id == id) else {
+            return;
+        };
+        self.busy_login = Some(row.account.name.clone());
+        let dir = PathBuf::from(&row.account.dir);
+        let provider = row.account.provider;
+        cx.spawn_in(window, async move |this, cx| {
+            let res = bridge::run(async move { provider::login(provider, &dir).await })
+                .await
+                .and_then(|r| r);
+            this.update(cx, |this, cx| {
+                this.busy_login = None;
+                match res {
+                    Ok(ok) => this.set_status(id, ok, cx),
+                    Err(e) => {
+                        this.set_status(id, false, cx);
+                        this.notice = e;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn remove_account(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.run.as_ref().is_some_and(|r| r.account.id == id) {
+            self.notice = "Stop the running reply before removing its account.".into();
+            cx.notify();
+            return;
+        }
+        if self.db.remove_account(id).is_ok() {
+            if let Some(i) = self.accounts.iter().position(|r| r.account.id == id) {
+                let _ = std::fs::remove_dir_all(&self.accounts[i].account.dir);
+                self.accounts.remove(i);
+            }
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+            self.reload_messages();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn view_accounts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut list = div().flex().flex_col().gap_2();
+        if self.accounts.is_empty() {
+            list = list.child(widgets::empty_state(
+                IconName::CircleUser,
+                "No accounts yet",
+                "Add one below. Each Claude account signs in through its own isolated CLI folder.",
+                &theme,
+            ));
+        }
+        for r in &self.accounts {
+            let id = r.account.id;
+            let (label, color) = match r.status {
+                Status::Checking => ("Checking…", theme.muted_foreground),
+                Status::Ready => ("Ready", theme.success),
+                Status::SignedOut => ("Signed out", theme.warning),
+            };
+            let initial = r
+                .account
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_default();
+            let mut row = widgets::card(&theme)
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.18))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary)
+                        .child(initial),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(r.account.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(color)
+                                .child(widgets::dot(color))
+                                .child(format!("{} · {label}", r.account.provider.label())),
+                        ),
+                );
+            if r.status == Status::SignedOut && self.busy_login.is_none() {
+                row = row.child(
+                    Button::new(("signin", id as usize))
+                        .small()
+                        .primary()
+                        .label("Sign in")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.login(id, window, cx)),
+                        ),
+                );
+            }
+            row = row.child(
+                widgets::icon_button(("remove", id as usize), IconName::Trash, "Remove account")
+                    .on_click(cx.listener(move |this, _, _w, cx| this.remove_account(id, cx))),
+            );
+            list = list.child(row);
+        }
+
+        let can_add = self.busy_login.is_none();
+        let mut page = div()
+            .w_full()
+            .max_w(px(720.))
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p_8()
+            .child(widgets::page_header(
+                "Accounts",
+                "Accounts sign in through the official Claude or Cursor CLI. Passwords and tokens never pass through this app. Cursor keeps one machine-wide login, so only one Cursor account can be added.",
+                widgets::icon_button("back", IconName::X, "Close").on_click(cx.listener(
+                    |this, _, _w, cx| {
+                        this.screen = Screen::Workbench;
+                        cx.notify();
+                    },
+                )),
+                &theme,
+            ))
+            .child(list)
+            .child(
+                widgets::card(&theme)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Add an account"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.name_input)))
+                            .child(
+                                Button::new("add")
+                                    .primary()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .label("Claude")
+                                    .disabled(!can_add)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_account(Provider::Claude, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-cursor")
+                                    .icon(Icon::new(IconName::Plus))
+                                    .label("Cursor")
+                                    .disabled(!can_add || !agents::cursor::supported())
+                                    .tooltip(if agents::cursor::supported() {
+                                        "Add a Cursor account"
+                                    } else {
+                                        "Cursor's command-line tool is not available on Windows"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_account(Provider::Cursor, window, cx)
+                                    })),
+                            ),
+                    ),
+            );
+        if let Some(name) = &self.busy_login {
+            page = page.child(widgets::banner(
+                format!("Finish signing in to “{name}” in your browser…"),
+                theme.info,
+            ));
+        }
+        if !self.notice.is_empty() {
+            page = page.child(widgets::banner(self.notice.clone(), theme.danger));
+        }
+        let _ = window;
+        div()
+            .id("accounts-page")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(page)
+    }
+}
+
+fn unique_dir_name(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{slug}-{ts}")
+}

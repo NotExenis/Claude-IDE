@@ -1,0 +1,307 @@
+//! Claude Code CLI helpers. Each account is an isolated `CLAUDE_CONFIG_DIR`.
+//! We only launch the CLI; credential files are never read.
+use crate::backend::{AgentBackend, Run};
+use crate::event::{AgentEvent, FileChange, RunRequest, Usage};
+use crate::process::spawn_cli;
+use serde_json::Value;
+use std::path::Path;
+use tokio::process::Command;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("could not run `claude`: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("login did not complete")]
+    LoginFailed,
+}
+
+/// Runs `claude auth login` for the account dir. Opens the browser; resolves
+/// when the CLI exits.
+pub async fn login(dir: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(dir)?;
+    let status = Command::new(crate::exe::program("claude"))
+        .args(["auth", "login"])
+        .env("CLAUDE_CONFIG_DIR", dir)
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::LoginFailed)
+    }
+}
+
+/// Whether the account dir currently holds a signed-in session.
+pub async fn is_logged_in(dir: &Path) -> Result<bool, Error> {
+    let out = Command::new(crate::exe::program("claude"))
+        .args(["auth", "status", "--json"])
+        .env("CLAUDE_CONFIG_DIR", dir)
+        .output()
+        .await?;
+    Ok(parse_logged_in(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_logged_in(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["loggedIn"].as_bool())
+        .unwrap_or(false)
+}
+
+/// Runs prompts through `claude -p` with stream-json output.
+pub struct ClaudeBackend;
+
+impl AgentBackend for ClaudeBackend {
+    fn start(&self, req: RunRequest) -> std::io::Result<Run> {
+        let mut cmd = Command::new(crate::exe::program("claude"));
+        cmd.args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--verbose",
+        ]);
+        if req.allow_edits {
+            cmd.args(["--permission-mode", "acceptEdits"]);
+        }
+        if let Some(id) = &req.resume {
+            cmd.args(["--resume", id]);
+        }
+        if !req.instructions.trim().is_empty() {
+            // `=` form: text that starts with a dash is still taken as the value.
+            cmd.arg(format!(
+                "--append-system-prompt={}",
+                req.instructions.trim()
+            ));
+        }
+        if !req.allowed_tools.is_empty() {
+            // Variadic flag: keep it last so nothing else is read as a tool.
+            cmd.arg("--allowedTools").args(&req.allowed_tools);
+        }
+        if let Some(cwd) = &req.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.env("CLAUDE_CONFIG_DIR", &req.config_dir);
+        spawn_cli(cmd, "claude", req.prompt, parse_line)
+    }
+}
+
+/// Parses one stream-json line into zero or more events. Unknown or malformed
+/// lines are ignored: the CLI output format is not a stable contract.
+pub fn parse_line(line: &str) -> Vec<AgentEvent> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return vec![];
+    };
+    let str_of = |x: &Value| x.as_str().map(str::to_owned);
+    match v["type"].as_str() {
+        Some("system") if v["subtype"] == "init" => str_of(&v["session_id"])
+            .map(|session_id| AgentEvent::Started { session_id })
+            .into_iter()
+            .collect(),
+        Some("stream_event") => {
+            let e = &v["event"];
+            if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
+                str_of(&e["delta"]["text"])
+                    .filter(|t| !t.is_empty())
+                    .map(AgentEvent::TextDelta)
+                    .into_iter()
+                    .collect()
+            } else {
+                vec![]
+            }
+        }
+        Some("rate_limit_event") => {
+            let info = &v["rate_limit_info"];
+            let win = |k: &str| info["unifiedWindows"][k]["utilization"].as_f64();
+            let resets = |k: &str| info["unifiedWindows"][k]["resetsAt"].as_i64();
+            vec![AgentEvent::Usage(Usage {
+                five_hour: win("five_hour"),
+                seven_day: win("seven_day"),
+                five_hour_resets_at: resets("five_hour"),
+                seven_day_resets_at: resets("seven_day"),
+                status: str_of(&info["status"]).unwrap_or_default(),
+            })]
+        }
+        Some("assistant") => v["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+            .filter_map(|b| {
+                let name = str_of(&b["name"])?;
+                Some(AgentEvent::ToolUse {
+                    id: str_of(&b["id"])?,
+                    summary: tool_summary(&name, &b["input"]),
+                    name,
+                })
+            })
+            .collect(),
+        Some("user") => {
+            let change = file_change(&v["tool_use_result"]);
+            let mut results: Vec<AgentEvent> = v["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|b| b["type"] == "tool_result")
+                .filter_map(|b| {
+                    Some(AgentEvent::ToolResult {
+                        id: str_of(&b["tool_use_id"])?,
+                        is_error: b["is_error"].as_bool().unwrap_or(false),
+                        change: None,
+                    })
+                })
+                .collect();
+            // A result's structured payload belongs to the (single) tool it answers.
+            if let (Some(AgentEvent::ToolResult { change: slot, .. }), Some(c)) =
+                (results.first_mut(), change)
+            {
+                *slot = Some(c);
+            }
+            results
+        }
+        Some("result") => vec![AgentEvent::Done {
+            text: str_of(&v["result"]).unwrap_or_default(),
+            is_error: v["is_error"].as_bool().unwrap_or(false),
+            session_id: str_of(&v["session_id"]),
+            cost_usd: v["total_cost_usd"].as_f64(),
+        }],
+        _ => vec![],
+    }
+}
+
+/// One short line describing a tool call, for the chat's tool cards.
+fn tool_summary(name: &str, input: &Value) -> String {
+    let field = |k: &str| input[k].as_str().map(str::to_owned);
+    let detail = match name {
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => field("file_path"),
+        "Bash" => field("command"),
+        "Grep" | "Glob" => field("pattern"),
+        "WebFetch" => field("url"),
+        "WebSearch" => field("query"),
+        _ => None,
+    };
+    match detail {
+        Some(d) => {
+            let d: String = d.split_whitespace().collect::<Vec<_>>().join(" ");
+            let short: String = d.chars().take(120).collect();
+            format!("{name} {short}")
+        }
+        None => name.to_string(),
+    }
+}
+
+/// Extracts a file change from a tool result's structured payload (Edit/Write).
+fn file_change(r: &Value) -> Option<FileChange> {
+    let path = r["filePath"].as_str()?;
+    let original = r["originalFile"].as_str().map(str::to_owned);
+    let mut diff: Vec<String> = r["structuredPatch"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|h| h["lines"].as_array().into_iter().flatten())
+        .filter_map(|l| l.as_str().map(str::to_owned))
+        .collect();
+    if diff.is_empty() && original.is_none() {
+        // A newly created file has no patch: show its content as all additions.
+        diff = r["content"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .map(|l| format!("+{l}"))
+            .collect();
+    }
+    Some(FileChange {
+        path: path.into(),
+        original,
+        diff,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_line, parse_logged_in};
+    use crate::event::AgentEvent;
+
+    #[test]
+    fn parses_recorded_fixture() {
+        let raw = include_str!("../tests/fixtures/claude_basic.jsonl");
+        let events: Vec<_> = raw.lines().flat_map(parse_line).collect();
+        assert!(matches!(events.first(), Some(AgentEvent::Started { .. })));
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello there, friend!");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Usage(u) if u.five_hour.is_some())));
+        match events.last() {
+            Some(AgentEvent::Done { text, is_error, .. }) => {
+                assert_eq!(text, "Hello there, friend!");
+                assert!(!is_error);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_tool_events_and_file_changes() {
+        let raw = include_str!("../tests/fixtures/claude_tools.jsonl");
+        let events: Vec<_> = raw.lines().flat_map(parse_line).collect();
+        let uses: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolUse { name, summary, .. } => {
+                    Some((name.as_str(), summary.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses.len(), 3);
+        assert_eq!(uses[0], ("Read", "Read /work/a.txt"));
+        let changes: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolResult {
+                    change: Some(c), ..
+                } => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes.len(), 2, "Read has no change; Edit and Write do");
+        let edit = changes[0];
+        assert_eq!(edit.original.as_deref(), Some("hello world\n"));
+        assert!(edit.diff.iter().any(|l| l == "-hello world"));
+        assert!(edit.diff.iter().any(|l| l == "+hello rust"));
+        let write = changes[1];
+        assert_eq!(write.original, None, "created file has no original");
+        assert_eq!(write.diff, vec!["+new".to_string()]);
+    }
+
+    #[test]
+    fn tool_summaries_are_short_single_lines() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo a\n   echo b"}}]}}"#;
+        match &parse_line(line)[0] {
+            AgentEvent::ToolUse { summary, .. } => assert_eq!(summary, "Bash echo a echo b"),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn ignores_garbage_and_unknown() {
+        assert!(parse_line("not json").is_empty());
+        assert!(parse_line(r#"{"type":"something_new","x":1}"#).is_empty());
+        assert!(parse_line(r#"{"type":"stream_event","event":{"type":"weird"}}"#).is_empty());
+    }
+
+    #[test]
+    fn parses_status() {
+        assert!(parse_logged_in(r#"{"loggedIn": true}"#));
+        assert!(!parse_logged_in(r#"{"loggedIn": false}"#));
+        assert!(!parse_logged_in("garbage"));
+    }
+}

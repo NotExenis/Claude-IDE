@@ -1,0 +1,5 @@
+# gpui 0.3 needs an unstable std feature (`trim_prefix_suffix`), so it requires nightly.
+# Pinned to a known-good date; bump deliberately.
+[toolchain]
+channel = "nightly-2026-12-14"
+components = ["clippy", "rustfmt"]

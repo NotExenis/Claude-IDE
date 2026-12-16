@@ -1,0 +1,19 @@
+This project is licensed under either of MIT or Apache-2.0, at your option
+(see LICENSE-MIT and LICENSE-APACHE).
+
+Third-party software
+--------------------
+The application is built on gpui and gpui-component (Apache-2.0, Zed Industries and
+contributors), tree-sitter and its grammars (MIT), wasmi (MIT OR Apache-2.0), SQLite
+(public domain, via rusqlite), and many other open-source crates. The icons come from
+Lucide (ISC license) through gpui-kit-assets. Full license texts of everything a build
+ships are generated with `scripts/third-party-licenses.py` and must accompany binary
+releases.
+
+Trademarks
+----------
+"Claude" and "Anthropic" are trademarks of Anthropic, PBC. "Cursor" is a trademark of
+Anysphere Inc. "OpenAI" is a trademark of OpenAI. This project is independent and is
+not affiliated with, endorsed by, or sponsored by any of them. It does not include any
+of their software: it launches command-line tools that you install and sign in to
+yourself, under your own accounts and their terms.
