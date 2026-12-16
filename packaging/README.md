@@ -23,7 +23,7 @@ Tag `vX.Y.Z` (it must equal `version` in `Cargo.toml`) and push the tag. CI buil
   `appimage/appimagetool.sha256`. Fill that file in once, from a download you trust:
   `curl -fsSLO https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage`
   then `sha256sum appimagetool-x86_64.AppImage` and paste the hash. CI refuses to run while it is a placeholder.
-- **Windows** (`windows/installer.iss`, Inno Setup): a per-user installer and a portable zip. The exe
+- **Windows** (`windows/installer.iss`, Inno Setup): a per-user installer. The exe
   embeds the icon, a DPI-aware manifest and version info (`crates/ui/build.rs`). Unsigned for now;
   signing options for open source projects (for example SignPath Foundation) are listed in
   `docs/ROADMAP.md`.

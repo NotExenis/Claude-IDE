@@ -65,7 +65,7 @@ file against `SHA256SUMS`; releases also carry GitHub build-provenance attestati
   [AppImageUpdate](https://github.com/AppImage/AppImageUpdate) if you want them; nothing updates
   by itself.
 - **Windows**: `claude-ide-<version>-windows-x64-setup.exe` (installs for your user, no
-  administrator rights) or the portable `.zip`. The builds are **not code-signed yet**, so
+  administrator rights). The builds are **not code-signed yet**, so
   Windows SmartScreen will warn ("unrecognized app"): choose *More info* -> *Run anyway*, or build from
   source.
 

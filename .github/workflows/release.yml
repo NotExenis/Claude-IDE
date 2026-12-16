@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag like v0.1.0 (it must match the version in Cargo.toml). This builds an AppImage for
-# Linux and an installer + zip for Windows, writes SHA256SUMS, attests build provenance, and
+# Linux and an installer for Windows, writes SHA256SUMS, attests build provenance, and
 # creates a DRAFT GitHub release for you to review and publish by hand.
 on:
   push:
@@ -83,9 +83,6 @@ jobs:
           mkdir -p dist/stage
           cp target/release/ui.exe dist/stage/claude-ide.exe
           cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.txt dist/stage/
-      - name: Portable zip
-        shell: pwsh
-        run: Compress-Archive -Path dist/stage/* -DestinationPath "dist/claude-ide-${{ needs.version.outputs.version }}-windows-x64.zip"
       - name: Installer (Inno Setup)
         shell: pwsh
         run: |
@@ -96,7 +93,6 @@ jobs:
         with:
           name: windows
           path: |
-            dist/*.zip
             dist/*-setup.exe
 
   publish:
