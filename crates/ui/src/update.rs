@@ -5,9 +5,10 @@
 //! - It is off by default; the user can check manually or switch on a check at startup.
 //! - It makes one anonymous request (no identifiers, no telemetry) using the system `curl`,
 //!   so the app needs no HTTP/TLS stack of its own.
-//! - Checking never downloads or installs anything: it reports the version and a link.
+//! - The startup check never downloads or installs anything: it reports the version and a link.
+//!   Only the user pressing "Check for updates" (or "Update now") installs, never anything automatic.
 //!
-//! Installing an update is a separate, explicit click, and is only done when everything verifies:
+//! Installing an update is only done when everything verifies:
 //! the release's `SHA256SUMS` must carry a valid signature (`ssh-keygen -Y verify`) from the release
 //! key whose public half is built into the app, and the downloaded file must match its hash. Only
 //! tagged GitHub releases of the configured repository are ever considered. See `docs/RELEASING.md`.

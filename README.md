@@ -33,8 +33,9 @@ history** across all of them, switching explicitly whenever you like.
 - The app makes **no network connections of its own** and has no telemetry. Only the CLIs you
   installed (and `ssh`/`git` when you use those features) touch the network. The one exception is
   an **optional update check** (Settings, off by default): one anonymous request to GitHub for
-  the latest *release*, through the system `curl`. It only tells you a newer version exists; it
-  never downloads or installs anything.
+  the latest *release*, through the system `curl`. It only tells you a newer version exists.
+  A release is downloaded and installed only when you press "Check for updates" in Settings, and
+  only if its signature and checksum verify.
 - It never reads, copies or transmits your login tokens: you sign in through each CLI's own
   flow, and each account lives in its own isolated config folder.
 - Chat history is stored locally in a SQLite file in your user data folder (not encrypted).

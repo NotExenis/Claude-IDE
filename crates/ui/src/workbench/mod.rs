@@ -898,7 +898,7 @@ impl Workbench {
         this.apply_settings(window, cx);
         this.reload_extensions(window, cx);
         if this.settings.bool("check_updates") {
-            this.check_for_updates(window, cx);
+            this.check_for_updates(false, window, cx);
         }
         // Developer aids: install an extension folder / pick a theme without clicking.
         #[cfg(debug_assertions)] // developer aid: compiled out of release builds

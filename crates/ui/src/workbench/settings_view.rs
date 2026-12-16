@@ -81,8 +81,15 @@ impl Workbench {
         cx.notify();
     }
 
-    /// One anonymous request for the latest release; the result only informs.
-    pub(crate) fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// One anonymous request for the latest release. The startup check only informs. With
+    /// `install` (the user pressed "Check for updates") a newer release is also downloaded,
+    /// verified and installed straight away, when this installation can verify and install it.
+    pub(crate) fn check_for_updates(
+        &mut self,
+        install: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.update_status == crate::update::UpdateStatus::Checking {
             return;
         }
@@ -92,13 +99,23 @@ impl Workbench {
             let res = bridge::run(async { crate::update::fetch_latest(crate::brand::REPO).await })
                 .await
                 .and_then(|r| r);
-            this.update(cx, |this, cx| {
-                use crate::update::{is_newer, UpdateStatus, CURRENT};
+            this.update_in(cx, |this, window, cx| {
+                use crate::update::{
+                    is_newer, platform, signing_key, Platform, UpdateStatus, CURRENT,
+                };
                 this.update_status = match res {
                     Ok(r) if is_newer(CURRENT, &r.version) => UpdateStatus::Available(r),
                     Ok(_) => UpdateStatus::UpToDate,
                     Err(e) => UpdateStatus::Failed(e),
                 };
+                let can_install =
+                    !matches!(platform(), Platform::Manual(_)) && signing_key().is_some();
+                if install
+                    && can_install
+                    && matches!(this.update_status, UpdateStatus::Available(_))
+                {
+                    this.start_update(window, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -636,7 +653,7 @@ impl Workbench {
                                                 | crate::update::UpdateStatus::Installing
                                         ))
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.check_for_updates(window, cx)
+                                            this.check_for_updates(true, window, cx)
                                         })),
                                 )
                                 .child(
@@ -678,7 +695,7 @@ impl Workbench {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Checking sends one anonymous request to GitHub. Updating happens only when you click, from a tagged release, and only if its signature and checksum verify."),
+                                .child("Pressing the button sends one anonymous request to GitHub and, if a newer tagged release exists, installs it, but only if its signature and checksum verify. You then choose when to restart."),
                         )
                         .child(
                             div()
