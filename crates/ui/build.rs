@@ -1,9 +1,8 @@
-//! On Windows: embed the application manifest (per-monitor DPI awareness, modern controls),
-//! the icon and the version information into the executable. gpui compiles its own manifest
-//! for itself, but a library's resources do not reach the final .exe, so the app embeds them.
+//! On Windows: embed the icon and the version information into the executable. The application
+//! manifest (DPI awareness, modern controls) is already embedded by gpui; adding a second one
+//! fails the link with CVT1100 (duplicate MANIFEST resource), so it is deliberately not here.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=windows/app.manifest");
     println!("cargo:rerun-if-changed=windows/app.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -23,9 +22,7 @@ fn main() {
     // rc wants forward slashes or escaped backslashes in paths.
     let path = |f: &str| dir.join(f).to_string_lossy().replace('\\', "/");
     let rc = format!(
-        r#"#define RT_MANIFEST 24
-1 RT_MANIFEST "{manifest}"
-1 ICON "{icon}"
+        r#"1 ICON "{icon}"
 
 1 VERSIONINFO
 FILEVERSION {a},{b},{c},0
@@ -49,12 +46,11 @@ BEGIN
   END
 END
 "#,
-        manifest = path("app.manifest"),
         icon = path("app.ico"),
     );
     let rc_path = out.join("app.rc");
     std::fs::write(&rc_path, rc).expect("write app.rc");
     embed_resource::compile(&rc_path, embed_resource::NONE)
-        .manifest_required()
+        .manifest_optional()
         .expect("embed the Windows resources");
 }

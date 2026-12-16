@@ -68,7 +68,7 @@ jobs:
           path: dist/*
 
   windows:
-    name: installer + zip (Windows)
+    name: installer (Windows)
     needs: version
     runs-on: windows-latest
     steps:

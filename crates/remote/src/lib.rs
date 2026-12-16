@@ -370,7 +370,9 @@ const MAX_CONTROL_DIR: usize = 49;
 #[cfg(unix)]
 pub fn control_dir(data_dir: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt;
+    // Our user id: the owner of /proc/self (Linux), else of the home folder (macOS has no /proc).
     let uid = std::fs::metadata("/proc/self")
+        .or_else(|_| std::fs::metadata(std::env::home_dir().unwrap_or_default()))
         .map(|m| m.uid())
         .unwrap_or(0);
     let mut candidates = vec![data_dir.join("ssh-control")];
