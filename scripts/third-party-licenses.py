@@ -7,8 +7,11 @@ notice to travel with copies). Needs `cargo` and a populated dependency cache
 """
 import json, os, subprocess, sys
 
+# Windows defaults to cp1252: always read and write UTF-8.
+sys.stdout.reconfigure(encoding="utf-8")
+
 meta = json.loads(subprocess.check_output(
-    ["cargo", "metadata", "--format-version", "1", "--locked"], text=True))
+    ["cargo", "metadata", "--format-version", "1", "--locked"], text=True, encoding="utf-8"))
 byid = {p["id"]: p for p in meta["packages"]}
 nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
 workspace = set(meta["workspace_members"])
@@ -33,7 +36,7 @@ for i in sorted(seen - workspace, key=lambda i: (byid[i]["name"], byid[i]["versi
     texts = []
     for f in sorted(os.listdir(root)):
         if f.upper().startswith(NAMES) and os.path.isfile(os.path.join(root, f)):
-            with open(os.path.join(root, f), errors="replace") as fh:
+            with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
                 texts.append((f, fh.read().strip()))
     header = f"{p['name']} {p['version']}  ({p.get('license') or 'see license file'})"
     if not texts:
