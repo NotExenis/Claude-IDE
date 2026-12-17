@@ -1,0 +1,66 @@
+# Flatpak manifest. It repackages the release tarball (built by CI from this repository), like the
+# Zed and VS Code Flatpaks do. A copy lives in the Flathub repo
+# (flathub/io.github.NotExenis.Sennit); Flathub's external data checker reads `x-checker-data`
+# and opens a pull request there for every new GitHub release. `scripts/bump-packaging.py` keeps
+# this copy in step.
+#
+# Local test build (needs org.flatpak.Builder from Flathub):
+#   flatpak run org.flatpak.Builder --user --install --force-clean build-dir \
+#     packaging/flatpak/io.github.NotExenis.Sennit.yml
+id: io.github.NotExenis.Sennit
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: claude-ide
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # The AI command-line tools, git and ssh talk to the network; so does the opt-in update check.
+  - --share=network
+  # An editor works on the user's files, and the tools it starts need the user's config, keys and
+  # logins: these run on the host through flatpak-spawn (see host-run).
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Flatpak
+  # File manager "reveal" and the file picker.
+  - --talk-name=org.freedesktop.FileManager1
+  # Host programs and the host shell are reached through /app/libexec/host-bin.
+  - --env=PATH=/app/libexec/host-bin:/app/bin:/usr/bin
+  - --env=SHELL=/app/libexec/host-bin/host-shell
+modules:
+  - name: sennit
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bin/claude-ide /app/bin/claude-ide
+      - |
+        for d in share/icons/hicolor/*/apps; do
+          size="${d#share/icons/hicolor/}"; size="${size%/apps}"
+          for f in "$d"/claude-ide.*; do
+            install -Dm644 "$f" "/app/share/icons/hicolor/$size/apps/io.github.NotExenis.Sennit.${f##*.}"
+          done
+        done
+      - sed -e 's|^Exec=.*|Exec=claude-ide|' -e 's|^Icon=.*|Icon=io.github.NotExenis.Sennit|'
+        share/applications/claude-ide.desktop > io.github.NotExenis.Sennit.desktop
+      - install -Dm644 io.github.NotExenis.Sennit.desktop /app/share/applications/io.github.NotExenis.Sennit.desktop
+      - install -Dm644 share/metainfo/io.github.NotExenis.Sennit.metainfo.xml
+        /app/share/metainfo/io.github.NotExenis.Sennit.metainfo.xml
+      - install -Dm755 host-run /app/libexec/host-bin/host-run
+      - |
+        for name in claude cursor-agent agent codex git ssh sftp scp ssh-keygen sshfs fusermount3 \
+            fusermount xdg-open host-shell; do
+          ln -s host-run "/app/libexec/host-bin/$name"
+        done
+      - install -Dm644 -t /app/share/doc/claude-ide share/doc/claude-ide/*
+    sources:
+      - type: archive
+        url: https://github.com/NotExenis/Sennit/releases/download/v0.1.8/claude-ide-0.1.8-linux-x86_64.tar.gz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        only-arches: [x86_64]
+        x-checker-data:
+          type: json
+          url: https://api.github.com/repos/NotExenis/Sennit/releases/latest
+          version-query: .tag_name | sub("^v"; "")
+          url-query: .assets[] | select(.name == "claude-ide-" + $version + "-linux-x86_64.tar.gz") | .browser_download_url
+      - type: file
+        path: host-run

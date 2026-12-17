@@ -1,0 +1,33 @@
+{
+    "version": "0.1.8",
+    "description": "Native code editor with an AI chat that uses your Claude, Cursor and OpenAI CLI subscriptions",
+    "homepage": "https://github.com/NotExenis/Sennit",
+    "license": "MIT|Apache-2.0",
+    "notes": "Sennit drives the official AI CLIs (claude, cursor-agent, codex); install and sign in to those separately.",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/NotExenis/Sennit/releases/download/v0.1.8/claude-ide-0.1.8-windows-x64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": [
+        [
+            "claude-ide.exe",
+            "sennit"
+        ]
+    ],
+    "shortcuts": [
+        [
+            "claude-ide.exe",
+            "Sennit"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/NotExenis/Sennit/releases/download/v$version/claude-ide-$version-windows-x64.zip"
+            }
+        }
+    }
+}

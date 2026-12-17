@@ -67,7 +67,10 @@ history** across all of them, switching explicitly whenever you like.
 - It never reads, copies or transmits your login tokens: you sign in through each CLI's own
   flow, and each account lives in its own isolated config folder.
 - Chat history is stored locally in a SQLite file in your user data folder (not encrypted).
-- There is no automatic account rotation. Switching accounts is always your action.
+- **Vendor terms:** there is no automatic account rotation. Switching accounts is always your
+  own action; Sennit never changes accounts by itself, for example to get around usage limits.
+  Each account still falls under its vendor's terms of use, and it is up to you to use them within
+  those terms (some plans are meant for one person, for example).
 - Extension code runs only in a WebAssembly sandbox: no network, no programs, files only inside
   the folder you have open and only if you approved it. See [SECURITY.md](SECURITY.md).
 
@@ -86,7 +89,22 @@ Windows is the next focus. If you try it, bug reports with details are very welc
 
 ## Install
 
-Download from the [Releases](https://github.com/NotExenis/Sennit/releases) page (verify the
+The AI command-line tools are not included: install and sign in to `claude`, `cursor-agent` or
+`codex` yourself. The package managers below carry releases from the next published version on.
+
+| | Command |
+|---|---|
+| Arch Linux (AUR) | `yay -S sennit-bin` (or `paru -S sennit-bin`) |
+| Arch Linux (pacman, no AUR helper) | `sudo pacman -U <url of sennit-bin-*.pkg.tar.zst from the release>` |
+| Flatpak (Flathub) | `flatpak install flathub io.github.NotExenis.Sennit` (once accepted on Flathub) |
+| Windows (winget) | `winget install NotExenis.Sennit` (once accepted in winget) |
+| Windows (Scoop) | `scoop bucket add sennit https://github.com/NotExenis/Sennit` then `scoop install sennit` |
+
+The Flatpak runs `claude`, `git`, `ssh` and your shell **on your system** (through
+`flatpak-spawn --host`), so it uses your normal logins and keys. Package-manager installs are
+updated through that package manager, not from inside the app.
+
+Or download from the [Releases](https://github.com/NotExenis/Sennit/releases) page (verify the
 file against `SHA256SUMS`; releases also carry GitHub build-provenance attestations):
 
 - **Linux**: `claude-ide-<version>-x86_64.AppImage`. `chmod +x` it and run it. For the icon in
@@ -97,7 +115,7 @@ file against `SHA256SUMS`; releases also carry GitHub build-provenance attestati
 - **Windows** (**untested**, please report what breaks): `claude-ide-<version>-windows-x64-setup.exe`
   (installs for your user, no administrator rights). The builds are **not code-signed yet**, so
   Windows SmartScreen will warn ("unrecognized app"): choose *More info* -> *Run anyway*, or build from
-  source.
+  source. A portable `claude-ide-<version>-windows-x64.zip` is attached as well.
 
 ### Updates
 

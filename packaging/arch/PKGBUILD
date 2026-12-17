@@ -1,0 +1,37 @@
+# Maintainer: NotExenis
+# AUR package `sennit-bin`. Kept up to date by .github/workflows/distribute.yml (via
+# scripts/bump-packaging.py) when a release is published; the same file builds the
+# .pkg.tar.zst attached to each release (`sudo pacman -U <url>`).
+pkgname=sennit-bin
+pkgver=0.1.8
+pkgrel=1
+pkgdesc='Native code editor with an AI chat that uses your Claude, Cursor and OpenAI CLI subscriptions'
+arch=('x86_64')
+url='https://github.com/NotExenis/Sennit'
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland'
+         'vulkan-icd-loader' 'fontconfig' 'hicolor-icon-theme')
+optdepends=('claude-code: Claude accounts'
+            'git: source control'
+            'openssh: remote folders over SSH'
+            'sshfs: let the AI work on remote folders')
+provides=('sennit')
+conflicts=('sennit')
+options=('!strip' '!debug')
+source=("https://github.com/NotExenis/Sennit/releases/download/v${pkgver}/claude-ide-${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+package() {
+  cd "claude-ide-${pkgver}"
+  install -Dm755 bin/claude-ide "${pkgdir}/usr/bin/claude-ide"
+  ln -s claude-ide "${pkgdir}/usr/bin/sennit"
+  install -Dm644 share/applications/claude-ide.desktop "${pkgdir}/usr/share/applications/claude-ide.desktop"
+  cp -r share/icons "${pkgdir}/usr/share/"
+  install -Dm644 -t "${pkgdir}/usr/share/metainfo" share/metainfo/*.xml
+  install -Dm644 -t "${pkgdir}/usr/share/doc/sennit" share/doc/claude-ide/NOTICE
+  install -Dm644 -t "${pkgdir}/usr/share/licenses/sennit" \
+    share/doc/claude-ide/LICENSE-MIT share/doc/claude-ide/LICENSE-APACHE
+  [ -f share/doc/claude-ide/THIRD_PARTY_LICENSES.txt ] && \
+    install -Dm644 -t "${pkgdir}/usr/share/licenses/sennit" share/doc/claude-ide/THIRD_PARTY_LICENSES.txt
+  return 0
+}

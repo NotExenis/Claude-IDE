@@ -1,0 +1,141 @@
+name: Distribute
+
+# Runs when a release is PUBLISHED (release.yml only creates drafts, so nothing here happens until
+# you publish one by hand). Can also be started by hand for an already published tag.
+#
+#   1. manifests: points the Arch PKGBUILD, the Scoop bucket (bucket/sennit.json), the Flatpak
+#      manifest and the AppStream metainfo at the release, and commits that to main.
+#   2. aur:     pushes the PKGBUILD to the AUR (`sennit-bin`).        Needs AUR_* secrets.
+#   3. pacman:  builds sennit-bin-<v>-1-x86_64.pkg.tar.zst and attaches it to the release.
+#   4. winget:  opens a pull request on microsoft/winget-pkgs.         Needs WINGET_TOKEN.
+# Flathub is not done here: its external data checker watches the GitHub releases and opens a pull
+# request on flathub/io.github.NotExenis.Sennit by itself. Jobs whose secrets are missing are
+# skipped with a warning. One-time setup: packaging/README.md.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published release tag, for example v0.2.0'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: distribute
+
+jobs:
+  manifests:
+    name: update package manifests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - id: v
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::bad tag $TAG"; exit 1;; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Download and check the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          mkdir assets && cd assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "claude-ide-$VERSION-linux-x86_64.tar.gz" -p "claude-ide-$VERSION-windows-x64.zip" -p SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
+      - name: Update the manifests
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          DATE: ${{ github.event.release.published_at }}
+        run: |
+          linux=$(sha256sum "assets/claude-ide-$VERSION-linux-x86_64.tar.gz" | cut -d' ' -f1)
+          windows=$(sha256sum "assets/claude-ide-$VERSION-windows-x64.zip" | cut -d' ' -f1)
+          day="${DATE%%T*}"
+          python3 scripts/bump-packaging.py "$VERSION" "$linux" "$windows" ${day:+"$day"}
+      - name: Commit to main
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          git add packaging/arch/PKGBUILD bucket/sennit.json packaging/flatpak/
+          if git diff --cached --quiet; then echo "nothing to update"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Point the package manifests at v$VERSION"
+          git push origin HEAD:main
+
+  aur:
+    name: AUR (sennit-bin)
+    needs: manifests
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
+    steps:
+      - if: env.HAS_KEY != 'true'
+        run: echo "::warning::AUR_SSH_PRIVATE_KEY is not set, so the AUR package was not updated"
+      - if: env.HAS_KEY == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - if: env.HAS_KEY == 'true'
+        uses: KSXGitHub/github-actions-deploy-aur@v4
+        with:
+          pkgname: sennit-bin
+          pkgbuild: ./packaging/arch/PKGBUILD
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: Update to ${{ needs.manifests.outputs.version }}
+          ssh_keyscan_types: ed25519
+
+  pacman:
+    name: pacman package
+    needs: manifests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Build with makepkg (Arch container)
+        run: |
+          mkdir -p out && cp packaging/arch/PKGBUILD out/
+          docker run --rm -v "$PWD/out:/build" archlinux:base-devel bash -euc '
+            pacman -Syu --noconfirm --needed >/dev/null
+            useradd -m builder
+            chown -R builder /build
+            cd /build && su builder -c "makepkg --nodeps --noconfirm"'
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.manifests.outputs.tag }}
+        run: gh release upload "$TAG" out/*.pkg.tar.zst --repo "$GITHUB_REPOSITORY" --clobber
+
+  winget:
+    name: winget
+    needs: manifests
+    runs-on: windows-latest
+    env:
+      HAS_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+    steps:
+      - if: env.HAS_TOKEN != 'true'
+        run: echo "::warning::WINGET_TOKEN is not set, so no winget pull request was opened"
+      # Only updates an existing package: the first version is submitted by hand (packaging/README.md).
+      - if: env.HAS_TOKEN == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: NotExenis.Sennit
+          installers-regex: '-windows-x64-setup\.exe$'
+          release-tag: ${{ needs.manifests.outputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}

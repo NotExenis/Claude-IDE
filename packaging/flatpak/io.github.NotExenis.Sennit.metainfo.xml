@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.NotExenis.Sennit</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Sennit</name>
+  <summary>Code editor that uses the AI subscriptions you already have</summary>
+  <developer id="io.github.notexenis">
+    <name>NotExenis</name>
+  </developer>
+  <description>
+    <p>
+      Sennit is a fast, native code editor with a built-in AI chat, written in Rust. It does not
+      talk to any AI service itself and needs no API keys: it runs the official command-line tools
+      you already use (Claude Code, Cursor and the OpenAI Codex CLI), each signed in to your own
+      account through that tool's own login.
+    </p>
+    <p>
+      You can add several accounts and keep one chat history across all of them. Switching
+      accounts is always something you do yourself: Sennit never rotates accounts on its own, for
+      example to get around usage limits. Each vendor's terms of use still apply to the accounts you
+      sign in with.
+    </p>
+    <ul>
+      <li>Editor with syntax highlighting, tabs, file tree, project search and a command palette</li>
+      <li>Integrated terminal with tabs and splits</li>
+      <li>AI chat with streaming replies, diffs and one-click revert of agent changes</li>
+      <li>Usage meters per account, and retrying a message on another account</li>
+      <li>Skills, MCP servers and a command allow-list for the agent</li>
+      <li>Remote folders over SSH and Git source control</li>
+    </ul>
+    <p>
+      The AI command-line tools, git and ssh are not included. Sennit uses the ones installed on
+      your system.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.NotExenis.Sennit.desktop</launchable>
+  <url type="homepage">https://github.com/NotExenis/Sennit</url>
+  <url type="bugtracker">https://github.com/NotExenis/Sennit/issues</url>
+  <url type="vcs-browser">https://github.com/NotExenis/Sennit</url>
+  <url type="contribute">https://github.com/NotExenis/Sennit/blob/main/CONTRIBUTING.md</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The editor with the AI chat next to the code</caption>
+      <image>https://raw.githubusercontent.com/NotExenis/Sennit/main/docs/screenshots/editor-chat.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Several accounts, each signed in through its own CLI</caption>
+      <image>https://raw.githubusercontent.com/NotExenis/Sennit/main/docs/screenshots/accounts.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Skills, enabled per account</caption>
+      <image>https://raw.githubusercontent.com/NotExenis/Sennit/main/docs/screenshots/skills.png</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>Development</category>
+    <category>IDE</category>
+    <category>TextEditor</category>
+  </categories>
+  <keywords>
+    <keyword>editor</keyword>
+    <keyword>ide</keyword>
+    <keyword>ai</keyword>
+    <keyword>claude</keyword>
+    <keyword>code</keyword>
+  </keywords>
+  <requires>
+    <display_length compare="ge">900</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.8" date="2026-12-17">
+      <url type="details">https://github.com/NotExenis/Sennit/releases/tag/v0.1.8</url>
+    </release>
+  </releases>
+</component>

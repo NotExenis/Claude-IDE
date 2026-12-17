@@ -29,3 +29,37 @@ Tag `vX.Y.Z` (it must equal `version` in `Cargo.toml`) and push the tag. CI buil
   `docs/ROADMAP.md`.
 - **Checksums and provenance**: `SHA256SUMS` is attached, and every asset gets a GitHub build-provenance
   attestation.
+
+## Package managers (`.github/workflows/distribute.yml`)
+
+Publishing a draft release starts `distribute.yml`. It points `arch/PKGBUILD`, `../bucket/sennit.json`
+(Scoop), `flatpak/io.github.NotExenis.Sennit.yml` and the AppStream metainfo at the release
+(`scripts/bump-packaging.py`, committed to `main` by the workflow), then updates the AUR, attaches a
+pacman package to the release and opens a winget pull request. Jobs whose secrets are missing are
+skipped with a warning. Release files used: `claude-ide-<v>-linux-x86_64.tar.gz` (Arch, Flatpak;
+`linux/build-tarball.sh`) and `claude-ide-<v>-windows-x64.zip` (Scoop). Both appear from the first
+release built after this was added.
+
+### One-time setup (by the maintainer)
+
+- **AUR** (`sennit-bin`): make an account on aur.archlinux.org, add an SSH public key to it, and
+  set the repository secrets `AUR_SSH_PRIVATE_KEY` (a key used only for this), `AUR_USERNAME` and
+  `AUR_EMAIL`. The first push creates the package.
+- **pacman**: nothing to set up. Official Arch repositories only take packages adopted by an Arch
+  maintainer, so this is a `.pkg.tar.zst` on the release (`sudo pacman -U <url>`), next to the AUR.
+- **Scoop**: nothing to set up; this repository is the bucket (`bucket/sennit.json`).
+- **winget** (`NotExenis.Sennit`): the first version must be submitted by hand, e.g. with
+  [Komac](https://github.com/russellbanks/Komac) (`komac new NotExenis.Sennit --urls <setup.exe url>
+  --submit`) or `wingetcreate new <setup.exe url>` on Windows. Installer type `inno`, scope `user`.
+  Then fork `microsoft/winget-pkgs` to your account and set the secret `WINGET_TOKEN` (a classic
+  token with the `public_repo` scope); later versions are opened automatically.
+- **Flathub** (`io.github.NotExenis.Sennit`): submit `flatpak/io.github.NotExenis.Sennit.yml` (with
+  `flatpak/host-run`) as a pull request to `flathub/flathub` on its `new-pr` branch, following
+  docs.flathub.org/docs/for-app-authors/submission. The `io.github.NotExenis` id is verified through
+  the GitHub account. After it is accepted, Flathub's external data checker (`x-checker-data`) opens
+  update pull requests in `flathub/io.github.NotExenis.Sennit` for each release. Expect review
+  questions about `--talk-name=org.freedesktop.Flatpak` and `--filesystem=home`: the app has to run
+  the user's own AI CLIs, git and ssh on the host, like the Zed and VS Code Flatpaks.
+  Local test: `flatpak install flathub org.flatpak.Builder`, then
+  `flatpak run org.flatpak.Builder --user --install --force-clean build-dir packaging/flatpak/io.github.NotExenis.Sennit.yml`
+  (with a real tarball URL and checksum).

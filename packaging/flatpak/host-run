@@ -1,0 +1,41 @@
+#!/bin/sh
+# Runs a program on the HOST from inside the Flatpak sandbox. Sennit needs the user's own `claude`,
+# `cursor-agent`, `codex`, `git`, `ssh` and so on (with their logins, keys and config), which do not
+# exist inside the sandbox. Each of those names is a symlink to this script in
+# /app/libexec/host-bin, which is first on PATH.
+#
+# Only the variables Sennit sets for these tools are passed on (account folders, git and ssh
+# options, the terminal type); `flatpak-spawn --host` starts from the session's environment
+# otherwise. The working directory is passed on too. App data lives in ~/.var/app/<id>/, which is
+# the same path on the host, so account folders resolve on both sides.
+set -eu
+name="$(basename "$0")"
+
+set -- "$name" "$@"
+unset_api_keys=""
+case "$name" in
+  host-shell)
+    # The terminal pane: the user's login shell on the host.
+    exec flatpak-spawn --host --watch-bus --directory="$PWD" --env=TERM="${TERM:-xterm-256color}" \
+      --env=COLORTERM="${COLORTERM:-truecolor}" \
+      sh -c 'shell="$(getent passwd "$(id -un)" | cut -d: -f7)"; exec "${shell:-/bin/sh}" -l'
+    ;;
+  codex) unset_api_keys=1 ;;
+esac
+
+# Variables to forward when set in the sandbox.
+for var in CLAUDE_CONFIG_DIR CURSOR_CONFIG_DIR CODEX_HOME \
+  GIT_TERMINAL_PROMPT GIT_ASKPASS GIT_EDITOR GIT_PAGER GIT_CONFIG_NOSYSTEM \
+  SSH_ASKPASS SSH_ASKPASS_REQUIRE TERM COLORTERM NO_COLOR LANG LC_ALL; do
+  eval "value=\${$var+set}"
+  if [ "$value" = set ]; then
+    eval "value=\$$var"
+    set -- "$var=$value" "$@"
+  fi
+done
+
+if [ -n "$unset_api_keys" ]; then
+  # OpenAI accounts must use their own login, never an API key from the environment.
+  exec flatpak-spawn --host --watch-bus --directory="$PWD" env -u OPENAI_API_KEY -u CODEX_API_KEY "$@"
+fi
+exec flatpak-spawn --host --watch-bus --directory="$PWD" env "$@"
