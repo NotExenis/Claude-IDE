@@ -15,8 +15,12 @@ as subprocesses, each signed in under your own account. That lets you keep **sev
 accounts** (for example two Claude subscriptions, a Cursor one and a ChatGPT one) and **one shared chat
 history** across all of them, switching explicitly whenever you like.
 
-> **Status: early.** Developed and used daily on Linux. Windows and macOS are being brought
-> up (see [Platforms](#platforms)). Expect rough edges and breaking changes.
+> **Status: early.** Expect rough edges and breaking changes.
+> - **Linux:** mostly tested. It is developed and used daily there.
+> - **Windows:** builds and has a download, but is **untested**: it has not been run yet.
+> - **macOS:** **untested**, and the app is not built for it yet (build from source at your own risk).
+>
+> Details per feature are under [Platforms](#platforms).
 > The app was called `claude-ide` before; the release files and the data folder still use
 > that name.
 
@@ -50,14 +54,6 @@ history** across all of them, switching explicitly whenever you like.
     <td align="center"><b>Accounts</b>: each signs in through its own CLI</td>
     <td align="center"><b>Skills</b>: installed into every account</td>
   </tr>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/palette.png" alt="The command palette"></td>
-    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings: what the agent may do, and how much history a new account gets"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Command palette</b></td>
-    <td align="center"><b>Settings</b>: you decide what the agent may do</td>
-  </tr>
 </table>
 
 ## Privacy and safety
@@ -79,7 +75,7 @@ history** across all of them, switching explicitly whenever you like.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Editor, chat, terminal, skills, extensions | works (developed here) | type-checks; **not yet run** | core crates compile; UI not yet built |
+| Editor, chat, terminal, skills, extensions | mostly tested (developed here) | builds; **untested** | **untested**; UI not built yet |
 | Claude CLI | yes | yes (native installer) | yes |
 | Cursor CLI | yes | **no** (Cursor ships no Windows CLI) | yes |
 | OpenAI Codex CLI (ChatGPT sign-in) | yes (**not yet tried with a real account**) | OpenAI calls native Windows experimental | yes |
@@ -98,8 +94,8 @@ file against `SHA256SUMS`; releases also carry GitHub build-provenance attestati
   `packaging/linux/install-desktop.sh`. Delta updates are available with
   [AppImageUpdate](https://github.com/AppImage/AppImageUpdate) if you want them; nothing updates
   by itself.
-- **Windows**: `claude-ide-<version>-windows-x64-setup.exe` (installs for your user, no
-  administrator rights). The builds are **not code-signed yet**, so
+- **Windows** (**untested**, please report what breaks): `claude-ide-<version>-windows-x64-setup.exe`
+  (installs for your user, no administrator rights). The builds are **not code-signed yet**, so
   Windows SmartScreen will warn ("unrecognized app"): choose *More info* -> *Run anyway*, or build from
   source.
 
