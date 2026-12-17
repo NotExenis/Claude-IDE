@@ -244,7 +244,12 @@ impl Workbench {
         cx.notify();
     }
 
-    fn open_terminal_at(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_terminal_at(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dir = if self.path_is_dir(path) {
             path.to_path_buf()
         } else {

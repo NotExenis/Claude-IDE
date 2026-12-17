@@ -364,7 +364,7 @@ impl Workbench {
 
     pub(crate) fn view_skills(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -476,7 +476,7 @@ impl Workbench {
                 )
                 .child(toggles);
             if previewing {
-                card = card.child(preview_box(&s.content, i, &theme));
+                card = card.child(preview_box(&s.content, i, &theme, window, cx));
             }
             list = list.child(card);
         }
@@ -640,7 +640,7 @@ impl Workbench {
                             .text_color(theme.muted_foreground)
                             .child("Review the instructions below. Only SKILL.md is imported; any scripts in that folder are left behind."),
                     )
-                    .child(preview_box(&c.content, 9999, &theme))
+                    .child(preview_box(&c.content, 9999, &theme, window, cx))
                     .child(
                         div()
                             .flex()
@@ -673,8 +673,14 @@ impl Workbench {
     }
 }
 
-fn preview_box(content: &str, id: usize, theme: &Theme) -> AnyElement {
-    div()
+fn preview_box(
+    content: &str,
+    id: usize,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let text = div()
         .id(("sk-text", id))
         .max_h(px(260.))
         .overflow_y_scroll()
@@ -685,6 +691,10 @@ fn preview_box(content: &str, id: usize, theme: &Theme) -> AnyElement {
         .bg(theme.background)
         .font_family(theme.mono_font_family.clone())
         .text_xs()
-        .children(content.lines().map(|l| div().child(l.to_string())))
-        .into_any_element()
+        .children(content.lines().map(|l| div().child(l.to_string())));
+    super::own_scroll(
+        ("sk-text-wrap", id),
+        super::with_scrollbar(("sk-text-bar", id), text, window, cx),
+    )
+    .into_any_element()
 }

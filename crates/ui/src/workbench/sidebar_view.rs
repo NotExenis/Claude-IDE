@@ -209,7 +209,7 @@ impl Workbench {
         let body = match self.sidebar {
             SidebarMode::Files => self.sidebar_files(window, cx).into_any_element(),
             SidebarMode::Chats => self.sidebar_chats(window, cx).into_any_element(),
-            SidebarMode::Search => self.sidebar_search(cx).into_any_element(),
+            SidebarMode::Search => self.sidebar_search(window, cx).into_any_element(),
             SidebarMode::Git => self.sidebar_git(cx).into_any_element(),
         };
         let right = self.sidebar_on_right();
@@ -361,11 +361,61 @@ impl Workbench {
             .child(
                 self.sidebar_header(
                     "Chats",
-                    icon_button("new-chat", IconName::Plus, "New chat")
-                        .on_click(cx.listener(|this, _, _w, cx| this.new_chat(cx))),
+                    div()
+                        .flex()
+                        .items_center()
+                        .children((!self.chats.is_empty()).then(|| {
+                            icon_button("clear-chats", IconName::Trash, "Delete all chats")
+                                .on_click(cx.listener(|this, _, _w, cx| this.ask_clear_chats(cx)))
+                        }))
+                        .child(
+                            icon_button("new-chat", IconName::Plus, "New chat")
+                                .on_click(cx.listener(|this, _, _w, cx| this.new_chat(cx))),
+                        ),
                     &theme,
                 ),
             )
+            .children((self.clear_chats_armed && !self.chats.is_empty()).then(|| {
+                let n = self.chats.len();
+                div()
+                    .mx_3()
+                    .mb_2()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.danger.opacity(0.5))
+                    .bg(theme.danger.opacity(0.08))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().child(format!(
+                        "Delete all {n} chat{}? Their messages are removed for good.",
+                        if n == 1 { "" } else { "s" }
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("clear-chats-yes")
+                                    .small()
+                                    .danger()
+                                    .label("Delete all")
+                                    .on_click(
+                                        cx.listener(|this, _, _w, cx| this.clear_all_chats(cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("clear-chats-no")
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.clear_chats_armed = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+            }))
             .child(
                 div()
                     .px_3()
@@ -597,6 +647,7 @@ impl Workbench {
         let path = e.path.clone();
         let is_dir = e.is_dir;
         let drag_path = e.path.clone();
+        let middle_path = e.path.clone();
         let drag_name = e.name.clone();
         let theme_drop = theme.list_active;
         // Dropping on a file means "next to it": into its folder.
@@ -691,6 +742,20 @@ impl Workbench {
                     this.open_preview(path.clone(), window, cx);
                 }
             }))
+            // Middle click opens a file in a tab that stays (not a preview); on a folder it
+            // opens a terminal there.
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.tree_selected = Some(middle_path.clone());
+                    if is_dir {
+                        this.open_terminal_at(&middle_path, window, cx);
+                    } else {
+                        this.open_file(middle_path.clone(), window, cx);
+                    }
+                }),
+            )
             .child(lead)
             .child(
                 Icon::new(kind)

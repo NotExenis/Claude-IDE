@@ -509,7 +509,11 @@ impl Workbench {
         // One category per tab; a search looks through all of them.
         if !searching {
             let mut tabs = div().flex().flex_wrap().gap_1p5();
-            for (i, name) in CATEGORIES.iter().chain(["About"].iter()).enumerate() {
+            for (i, name) in CATEGORIES
+                .iter()
+                .chain(["Keyboard", "About"].iter())
+                .enumerate()
+            {
                 tabs = tabs.child(chip(
                     ("settings-tab", i),
                     *name,
@@ -548,7 +552,12 @@ impl Workbench {
                         || w.contains(&filter.trim().to_lowercase())
                         || filter.trim().to_lowercase().contains(w)
                 });
-            if defs.is_empty() && !tools_here {
+            let mcp_here = *category == "Chat and agent"
+                && ["mcp", "server", "tool", "agent"].iter().any(|w| {
+                    let f = filter.trim().to_lowercase();
+                    f.is_empty() || w.contains(&f) || f.contains(w)
+                });
+            if defs.is_empty() && !tools_here && !mcp_here {
                 continue;
             }
             let mut card = widgets::card(&theme).gap_4();
@@ -571,8 +580,28 @@ impl Workbench {
                 page = page.child(self.tools_card(cx));
                 shown += 1;
             }
+            if mcp_here {
+                page = page.child(self.mcp_card(cx));
+                shown += 1;
+            }
         }
-        let about_tab = !searching && self.settings_tab == CATEGORIES.len();
+        let keys_tab = !searching && self.settings_tab == CATEGORIES.len();
+        let keys_match = searching
+            && ["keyboard", "shortcut", "hotkey", "keybinding", "keys"]
+                .iter()
+                .any(|w| w.contains(&filter.trim().to_lowercase()));
+        if keys_tab || keys_match {
+            if keys_match {
+                page = page.child(
+                    div()
+                        .pt_2()
+                        .child(widgets::section_label("Keyboard shortcuts", &theme)),
+                );
+            }
+            page = page.child(self.keys_page(cx));
+            shown += 1;
+        }
+        let about_tab = !searching && self.settings_tab == CATEGORIES.len() + 1;
         let about_match = searching
             && ["about", "data", "folder"]
                 .iter()

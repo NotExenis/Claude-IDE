@@ -7,6 +7,7 @@ mod bridge;
 mod export;
 mod ext_completions;
 mod git;
+mod keymap;
 mod perf;
 mod provider;
 mod settings;
@@ -27,7 +28,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             theme::install(cx);
-            workbench::bind_keys(cx);
+            // Shortcuts are installed by the workbench once it has read the user's changes.
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,

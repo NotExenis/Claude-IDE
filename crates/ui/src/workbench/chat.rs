@@ -73,6 +73,31 @@ impl Workbench {
         self.refresh_chats(cx);
     }
 
+    /// Shows the chat list with a confirmation bar for deleting every chat.
+    pub(crate) fn ask_clear_chats(&mut self, cx: &mut Context<Self>) {
+        self.show_sidebar(super::SidebarMode::Chats, cx);
+        self.clear_chats_armed = !self.chats.is_empty();
+        cx.notify();
+    }
+
+    /// Deletes every chat (after the user confirmed). A running turn is stopped first.
+    pub(crate) fn clear_all_chats(&mut self, cx: &mut Context<Self>) {
+        self.clear_chats_armed = false;
+        self.run = None;
+        match self.db.delete_all_chats() {
+            Ok(n) => {
+                self.current = None;
+                self.messages.clear();
+                self.changes.clear();
+                self.changes_chat = None;
+                self.notice = format!("Deleted {n} chat{}.", if n == 1 { "" } else { "s" });
+            }
+            Err(e) => self.notice = format!("Could not delete the chats: {e}"),
+        }
+        self.refresh_chats(cx);
+        cx.notify();
+    }
+
     /// Why a `/skill` message cannot run on this account, if it cannot.
     fn skill_problem(&self, text: &str, account: &Account) -> Option<String> {
         let (skill, _) = skills::find_invocation(&self.library, text)?;
@@ -173,6 +198,15 @@ impl Workbench {
 
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.chat_input.read(cx).value().trim().to_string();
+        if is_clear_command(&text) {
+            // Like `/clear` in the Claude CLI: start over. The old chat stays in the Chats list.
+            self.run = None;
+            self.attachments.clear();
+            self.chat_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_chat(cx);
+            return;
+        }
         if text.is_empty() || self.run.is_some() || self.mounting {
             return;
         }
@@ -339,6 +373,7 @@ impl Workbench {
                 .extend(["Bash", "PowerShell", "WebFetch", "WebSearch"].map(str::to_owned));
         }
         allowed_tools.extend(grants.rules);
+        allowed_tools.extend(self.mcp.trusted_rules());
         let req = RunRequest {
             config_dir: PathBuf::from(&account.dir),
             prompt,
@@ -349,6 +384,9 @@ impl Workbench {
             allow_removals: grants.removals,
             allow_shell: self.settings.bool("cursor_shell"),
             instructions: self.settings.text("agent_instructions"),
+            mcp_config: (provider == Provider::Claude)
+                .then(|| self.mcp.claude_config())
+                .flatten(),
             model: (account.provider == Provider::Cursor)
                 .then(|| self.cursor_model.clone())
                 .flatten(),
@@ -826,9 +864,23 @@ pub(crate) fn title_from(text: &str) -> String {
     t
 }
 
+/// The message is the app's own `/clear` command (not sent to the agent).
+pub(crate) fn is_clear_command(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("/clear")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn recognises_only_a_bare_clear() {
+        assert!(is_clear_command("/clear"));
+        assert!(is_clear_command("  /CLEAR \n"));
+        assert!(!is_clear_command("/clear the cache please"));
+        assert!(!is_clear_command("clear"));
+        assert!(!is_clear_command("/clearer"));
+    }
 
     fn msg(role: Role, content: &str) -> ChatMessage {
         ChatMessage {

@@ -19,6 +19,7 @@ async fn streams_a_reply_and_resumes() {
         allow_removals: false,
         allow_shell: false,
         instructions: String::new(),
+        mcp_config: None,
     };
 
     let mut run = CursorBackend

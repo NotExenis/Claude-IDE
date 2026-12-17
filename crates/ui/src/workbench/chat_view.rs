@@ -15,7 +15,7 @@ use store::Role;
 impl Workbench {
     pub(crate) fn view_chat(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -243,7 +243,7 @@ impl Workbench {
         if let Some(a) = self.approval_bar(cx) {
             foot = foot.child(a);
         }
-        if let Some(p) = self.changes_panel(cx) {
+        if let Some(p) = self.changes_panel(window, cx) {
             foot = foot.child(p);
         }
         if let Some(r) = self.retry_bar(cx) {
@@ -458,7 +458,35 @@ impl Workbench {
     }
 
     /// Files the agent changed in its latest turn, with diff and revert.
-    fn changes_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// What the hover card of a changed file shows, read when the hover starts.
+    pub(crate) fn change_preview(&self, i: usize) -> Option<super::change_preview::ChangePreview> {
+        let c = self.changes.get(i)?;
+        let rel = self
+            .workspace
+            .as_deref()
+            .and_then(|w| c.path.strip_prefix(w).ok())
+            .unwrap_or(&c.path)
+            .display()
+            .to_string();
+        use super::change_preview::{ChangeKind, ChangePreview};
+        let kind = match (c.reverted, c.original.is_none()) {
+            (true, _) => ChangeKind::Reverted,
+            (false, true) => ChangeKind::New,
+            _ => ChangeKind::Edited,
+        };
+        Some(ChangePreview {
+            rel,
+            kind,
+            note: None,
+            hunks: c.hunks.len(),
+            hunks_reverted: c.hunks.iter().filter(|(_, done)| *done).count(),
+            diff: Some(c.diff.clone()),
+            error: None,
+            hint: "Click the name to show the diff here.",
+        })
+    }
+
+    fn changes_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.changes.is_empty() || self.changes_chat != self.current {
             return None;
         }
@@ -495,6 +523,15 @@ impl Workbench {
                 _ => "",
             };
             let path = c.path.clone();
+            // The card reads the change when it opens, so nothing is copied per render.
+            let me = cx.entity().downgrade();
+            let preview = move |_: &mut Window, cx: &mut App| {
+                let card = me.upgrade().and_then(|wb| wb.read(cx).change_preview(i));
+                match card {
+                    Some(card) => card.view(cx),
+                    None => cx.new(|_| gpui_kit::Empty).into(),
+                }
+            };
             let mut line = div()
                 .flex()
                 .items_center()
@@ -511,6 +548,8 @@ impl Workbench {
                 .child(
                     div()
                         .id(("chg", i))
+                        .tooltip(preview)
+                        .tooltip_show_delay(std::time::Duration::from_millis(300))
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -565,6 +604,7 @@ impl Workbench {
                     .max_h(px(220.))
                     .overflow_y_scroll()
                     .p_2()
+                    .pr_4() // room for the scroll bar
                     .rounded_md()
                     .bg(theme.background)
                     .font_family(theme.mono_font_family.clone())
@@ -611,7 +651,10 @@ impl Workbench {
                         lines = lines.child(div().text_color(line_color(l)).child(l.clone()));
                     }
                 }
-                col = col.child(lines);
+                col = col.child(super::own_scroll(
+                    ("diff-wrap", i),
+                    super::with_scrollbar(("diff-bar", i), lines, window, cx),
+                ));
             }
         }
         Some(col.into_any_element())
@@ -654,23 +697,42 @@ impl Workbench {
         if prefix.contains(char::is_whitespace) {
             return None;
         }
-        let account = self.selected?;
         let theme = cx.theme().clone();
-        let matches: Vec<&skills::Skill> = self
-            .library
-            .iter()
-            .filter(|s| s.name.starts_with(prefix) && self.skill_enabled(account, &s.name))
-            .take(8)
-            .collect();
-        if matches.is_empty() {
+        let matches: Vec<&skills::Skill> = match self.selected {
+            Some(account) => self
+                .library
+                .iter()
+                .filter(|s| s.name.starts_with(prefix) && self.skill_enabled(account, &s.name))
+                .take(8)
+                .collect(),
+            None => Vec::new(),
+        };
+        let clear = "clear".starts_with(&prefix.to_ascii_lowercase());
+        if matches.is_empty() && !clear {
             return None;
         }
-        let mut row = div().flex().flex_wrap().items_center().gap_1p5().child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("Skills:"),
-        );
+        let mut row = div().flex().flex_wrap().items_center().gap_1p5();
+        if clear {
+            row = row.child(chip(
+                "slash-clear",
+                "/clear  new chat",
+                false,
+                &theme,
+                cx.listener(|this, _, window, cx| {
+                    this.chat_input
+                        .update(cx, |st, cx| st.set_value("/clear", window, cx));
+                    this.send(window, cx);
+                }),
+            ));
+        }
+        if !matches.is_empty() {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Skills:"),
+            );
+        }
         for (i, s) in matches.into_iter().enumerate() {
             let name = s.name.clone();
             row = row.child(chip(

@@ -72,6 +72,14 @@ impl Workbench {
                         }
                         this.activate_tab(i, cx)
                     }))
+                    // Middle click closes, as in browsers and most editors.
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(i, window, cx)
+                        }),
+                    )
                     .child(
                         Icon::new(file_icon(&name))
                             .with_size(Size::Small)
@@ -116,11 +124,19 @@ impl Workbench {
             );
         }
 
+        let code_size = px(self.settings.int("editor_font_size") as f32);
         let body: AnyElement = match self.tabs.get(self.active) {
             Some(tab) => div()
                 .flex_1()
                 .min_h_0()
-                .child(Editor::new(&tab.editor).h(relative(1.)).bordered(false))
+                .relative()
+                .child(
+                    Editor::new(&tab.editor)
+                        .h(relative(1.))
+                        .bordered(false)
+                        .text_size(code_size),
+                )
+                .child(zoom_wheel_catcher(cx.entity().downgrade()))
                 .into_any_element(),
             None => empty_state(
                 IconName::FileCode,
@@ -136,5 +152,61 @@ impl Workbench {
             col = col.child(tabs);
         }
         col.child(body)
+    }
+}
+
+/// Pixels of touchpad scrolling per zoom step (a mouse wheel notch is one step).
+const ZOOM_PIXELS_PER_STEP: f32 = 40.;
+
+/// Ctrl+wheel over the code zooms it. The editor scrolls on the same event and gpui has no
+/// capture-phase scroll listener on elements, so this paints one itself: in the capture
+/// phase it runs before the editor and stops the event. Plain wheel events pass through.
+fn zoom_wheel_catcher(wb: WeakEntity<Workbench>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let wb = wb.clone();
+            window.on_mouse_event(move |ev: &ScrollEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture
+                    || !ev.modifiers.secondary(cx)
+                    || !bounds.contains(&ev.position)
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                let lines = match ev.delta {
+                    ScrollDelta::Lines(d) => d.y,
+                    ScrollDelta::Pixels(d) => f32::from(d.y) / ZOOM_PIXELS_PER_STEP,
+                };
+                wb.update(cx, |wb, cx| wb.zoom_wheel_by(lines, cx)).ok();
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+impl Workbench {
+    /// Ctrl+wheel: wheel up (positive) zooms in. Small touchpad amounts add up to a step.
+    fn zoom_wheel_by(&mut self, lines: f32, cx: &mut Context<Self>) {
+        self.zoom_wheel += lines;
+        let steps = self.zoom_wheel.trunc();
+        if steps != 0. {
+            self.zoom_wheel -= steps;
+            self.zoom_editor(steps as i64, cx);
+        }
+    }
+
+    /// Changes the code font size by `steps` points; `0` resets it to the default.
+    pub(crate) fn zoom_editor(&mut self, steps: i64, cx: &mut Context<Self>) {
+        const KEY: &str = "editor_font_size";
+        if steps == 0 {
+            self.settings.reset(&self.db, KEY);
+        } else {
+            // `set` clamps to the setting's range (8 to 32).
+            let next = self.settings.int(KEY) + steps;
+            self.settings.set(&self.db, KEY, &next.to_string());
+        }
+        cx.notify();
     }
 }

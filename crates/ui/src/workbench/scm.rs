@@ -15,6 +15,54 @@ use gpui_kit::*;
 use std::path::PathBuf;
 use store::Provider;
 
+/// The hover card of a Source Control row. It opens at once with "Loading…" and fills in
+/// when `git diff` for that one file returns (run off the UI thread, like the diff panel).
+fn scm_hover_card(
+    root: PathBuf,
+    rel: String,
+    staged: bool,
+    untracked: bool,
+    letter: char,
+    cx: &mut App,
+) -> AnyView {
+    use super::change_preview::{git_diff_lines, ChangeKind, ChangePreview};
+    let card = cx.new(|_| ChangePreview {
+        rel: rel.clone(),
+        kind: ChangeKind::from_git(letter),
+        note: staged.then_some("Staged"),
+        hunks: 0,
+        hunks_reverted: 0,
+        diff: None,
+        error: None,
+        hint: "Click to see the full diff.",
+    });
+    let weak = card.downgrade();
+    cx.spawn(async move |cx| {
+        let text = bridge::run(async move {
+            tokio::task::spawn_blocking(move || git::diff(&root, &rel, staged, untracked))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+        })
+        .await
+        .and_then(|r| r);
+        weak.update(cx, |c, cx| {
+            match text {
+                Ok(t) => {
+                    let (lines, hunks) = git_diff_lines(&t);
+                    c.diff = Some(lines);
+                    c.hunks = hunks;
+                }
+                Err(e) => c.error = Some(e),
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    card.into()
+}
+
 /// The diff shown under the change lists.
 pub struct ScmDiff {
     pub rel: String,
@@ -640,15 +688,37 @@ impl Workbench {
             let rel = c.rel.clone();
             let toggle_rel = c.rel.clone();
             let open_path = g.root.join(c.rel.trim_end_matches('/'));
+            let bg_path = open_path.clone();
+            // Deleted files and folders have nothing to open.
+            let can_open = letter != 'D' && !c.rel.ends_with('/');
             let untracked = c.worktree == '?';
             let selected = self
                 .scm_diff
                 .as_ref()
                 .is_some_and(|d| d.rel == c.rel && d.staged == staged);
             let id = (if staged { "scm-s" } else { "scm-u" }, i);
+            // Folders (untracked, shown with a trailing `/`) have no diff to preview.
+            let hover = (!c.rel.ends_with('/')).then(|| {
+                let (root, rel) = (g.root.clone(), c.rel.clone());
+                let diff_untracked = untracked && !staged;
+                move |_: &mut Window, cx: &mut App| {
+                    scm_hover_card(
+                        root.clone(),
+                        rel.clone(),
+                        staged,
+                        diff_untracked,
+                        letter,
+                        cx,
+                    )
+                }
+            });
             col = col.child(
                 div()
                     .id(id)
+                    .when_some(hover, |d, hover| {
+                        d.tooltip(hover)
+                            .tooltip_show_delay(std::time::Duration::from_millis(300))
+                    })
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -666,6 +736,16 @@ impl Workbench {
                             this.scm_show_diff(rel.clone(), staged, untracked && !staged, w, cx);
                         }
                     }))
+                    // Middle click opens the file in a tab behind the current one.
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            if can_open {
+                                this.open_file_background(bg_path.clone(), None, w, cx);
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .flex_none()

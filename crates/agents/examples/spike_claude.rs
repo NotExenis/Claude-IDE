@@ -16,6 +16,7 @@ async fn turn(dir: &str, prompt: &str, resume: Option<String>) -> Option<String>
             allow_removals: false,
             allow_shell: false,
             instructions: String::new(),
+            mcp_config: None,
         })
         .expect("start");
     let mut session = None;

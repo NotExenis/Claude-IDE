@@ -17,6 +17,84 @@ impl Workbench {
         cx.notify();
     }
 
+    /// The search box changed: search once typing pauses (longer over ssh, where each search
+    /// is a round trip). Every change makes any earlier search stale.
+    pub(crate) fn search_as_you_type(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gen = self.next_search_gen();
+        if self.search_files_input.read(cx).value().trim().is_empty() {
+            self.search_hits.clear();
+            self.search_query.clear();
+            self.search_note.clear();
+            self.search_running = false;
+            self.sync_search_highlights(None, cx);
+            cx.notify();
+            return;
+        }
+        let delay = std::time::Duration::from_millis(if self.remote.is_some() { 450 } else { 150 });
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update_in(cx, |this, window, cx| {
+                if this.current_search_gen() == gen {
+                    this.run_search(window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Dev aid for screenshots (debug builds): `CLAUDE_IDE_SEARCH_PREVIEW=<hit index>` pins that
+    /// hit's hover card on screen, since a hover cannot be produced from a script.
+    pub(crate) fn dev_search_preview(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        let i: usize = std::env::var("CLAUDE_IDE_SEARCH_PREVIEW")
+            .ok()?
+            .parse()
+            .ok()?;
+        let card = self.search_preview(i)?.view(cx);
+        Some(
+            div()
+                .absolute()
+                .top(px(240.))
+                .left(px(250.))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// What the hover card for hit `i` shows.
+    fn search_preview(&self, i: usize) -> Option<super::search_preview::SearchPreview> {
+        let h = self.search_hits.get(i)?;
+        let rel = self
+            .workspace
+            .as_deref()
+            .and_then(|w| h.path.strip_prefix(w).ok())
+            .unwrap_or(&h.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        Some(super::search_preview::SearchPreview {
+            rel,
+            line: h.line,
+            start: h.context_start,
+            lines: h.context.clone(),
+            query: self.search_query.clone(),
+        })
+    }
+
+    fn next_search_gen(&self) -> u64 {
+        self.search_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    fn current_search_gen(&self) -> u64 {
+        self.search_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Searches now (Enter, or typing paused). A newer search makes this one stale: it stops
+    /// reading files and its results are dropped.
     pub(crate) fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_files_input.read(cx).value().trim().to_string();
         let Some(root) = self.search_scope.clone().or_else(|| self.workspace.clone()) else {
@@ -24,11 +102,14 @@ impl Workbench {
             cx.notify();
             return;
         };
-        if query.is_empty() || self.search_running {
+        if query.is_empty() {
             return;
         }
+        let gen = self.next_search_gen();
+        let gens = self.search_gen.clone();
         let remote = self.remote.clone();
         let max_hits = self.settings.int("search_max_results") as usize;
+        let searched = query.clone();
         self.search_running = true;
         self.search_note = "Searching…".into();
         cx.notify();
@@ -44,6 +125,9 @@ impl Workbench {
                                 .map(|h| workspace::SearchHit {
                                     path: h.path.into(),
                                     line: h.line,
+                                    // grep gives only the line itself: preview just that.
+                                    context: vec![h.text.clone()],
+                                    context_start: h.line,
                                     text: h.text,
                                 })
                                 .collect();
@@ -52,7 +136,8 @@ impl Workbench {
                         .map_err(|e| e.to_string());
                 }
                 tokio::task::spawn_blocking(move || {
-                    workspace::search_files(&root, &query, max_hits)
+                    let stale = || gens.load(std::sync::atomic::Ordering::SeqCst) != gen;
+                    workspace::search_files_until(&root, &query, max_hits, &stale)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -60,6 +145,9 @@ impl Workbench {
             .await
             .and_then(|r| r);
             this.update(cx, |this, cx| {
+                if this.current_search_gen() != gen {
+                    return; // more typing since: a newer search owns the list
+                }
                 this.search_running = false;
                 match res {
                     Ok((hits, truncated)) => {
@@ -76,6 +164,8 @@ impl Workbench {
                             format!("{} matches in {files} files", hits.len())
                         };
                         this.search_hits = hits;
+                        this.sync_search_highlights(Some(&searched), cx);
+                        this.search_query = searched;
                     }
                     Err(e) => {
                         this.flag_if_lost(&e);
@@ -281,7 +371,11 @@ impl Workbench {
         row
     }
 
-    pub(crate) fn sidebar_search(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn sidebar_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let mut results = div()
             .id("search-results")
@@ -302,7 +396,10 @@ impl Workbench {
                     .display()
                     .to_string();
                 results = results.child(
+                    // `truncate` clips overflow, which lets a flex item shrink to nothing
+                    // once the list is longer than the panel: keep its height.
                     div()
+                        .flex_none()
                         .pt_2()
                         .pb_0p5()
                         .text_xs()
@@ -312,9 +409,37 @@ impl Workbench {
                 );
             }
             let (path, line) = (h.path.clone(), h.line);
+            let bg_path = h.path.clone();
+            let (q1, q2) = (self.search_query.clone(), self.search_query.clone());
+            let (shown, ranges) = hit_excerpt(&h.text, &self.search_query);
+            let mark = HighlightStyle {
+                color: Some(theme.foreground),
+                background_color: Some(theme.primary.opacity(0.35)),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            };
+            let text =
+                StyledText::new(shown).with_highlights(ranges.into_iter().map(|r| (r, mark)));
+            // The hover card reads the hit when it opens, so nothing is copied per render.
+            let me = cx.entity().downgrade();
+            let preview = move |_: &mut Window, cx: &mut App| {
+                let card = me
+                    .upgrade()
+                    .and_then(|wb| wb.read(cx).search_preview(i))
+                    .unwrap_or_else(|| super::search_preview::SearchPreview {
+                        rel: String::new(),
+                        line: 0,
+                        start: 0,
+                        lines: Vec::new(),
+                        query: String::new(),
+                    });
+                card.view(cx)
+            };
             results = results.child(
                 div()
                     .id(("hit", i))
+                    .tooltip(preview)
+                    .tooltip_show_delay(std::time::Duration::from_millis(300))
                     .flex()
                     .gap_2()
                     .px_2()
@@ -324,8 +449,17 @@ impl Workbench {
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.list_hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pending_highlight = Some((path.clone(), q1.clone()));
                         this.open_file_at(path.clone(), Some(line), window, cx)
                     }))
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.pending_highlight = Some((bg_path.clone(), q2.clone()));
+                            this.open_file_background(bg_path.clone(), Some(line), window, cx)
+                        }),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -333,7 +467,7 @@ impl Workbench {
                             .text_color(theme.muted_foreground)
                             .child(format!("{}", h.line + 1)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(h.text.clone())),
+                    .child(div().flex_1().min_w_0().truncate().child(text)),
             );
         }
         let _ = file_name;
@@ -397,6 +531,68 @@ impl Workbench {
                     .text_color(theme.muted_foreground)
                     .child(self.search_note.clone()),
             )
-            .child(results)
+            .child(
+                super::with_scrollbar("search-results-bar", results, window, cx)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col(),
+            )
+    }
+}
+
+/// How many characters to keep before the first match when a line is cut short.
+const LEAD: usize = 10;
+
+/// The text shown for a hit and where the matches are in it. When the first match starts far
+/// into the line, the start is cut (marked with "…") so the match is visible in a narrow panel.
+fn hit_excerpt(text: &str, query: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let ranges = workspace::match_ranges(text, query);
+    let Some(first) = ranges.first() else {
+        return (text.to_string(), ranges);
+    };
+    let before = text[..first.start].chars().count();
+    if before <= LEAD + 6 {
+        return (text.to_string(), ranges);
+    }
+    let cut = text
+        .char_indices()
+        .nth(before - LEAD)
+        .map_or(first.start, |(i, _)| i);
+    let shown = format!("…{}", &text[cut..]);
+    let shift = '…'.len_utf8();
+    let ranges = ranges
+        .into_iter()
+        .map(|r| r.start - cut + shift..r.end - cut + shift)
+        .collect();
+    (shown, ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn short_lines_are_shown_whole() {
+        let (s, r) = hit_excerpt("let foo = Foo::new();", "foo");
+        assert_eq!(s, "let foo = Foo::new();");
+        assert_eq!(r, [4..7, 10..13]);
+    }
+
+    #[core::prelude::v1::test]
+    fn long_lines_are_cut_before_the_match() {
+        let line = format!("{}needle and NEEDLE", "x".repeat(100));
+        let (s, r) = hit_excerpt(&line, "needle");
+        assert!(s.starts_with('…'));
+        assert_eq!(s.chars().count(), 1 + LEAD + "needle and NEEDLE".len());
+        assert_eq!(r.len(), 2);
+        for range in r {
+            assert!(s[range].eq_ignore_ascii_case("needle"));
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn no_match_keeps_the_text() {
+        assert_eq!(hit_excerpt("abc", "zz"), ("abc".to_string(), vec![]));
     }
 }

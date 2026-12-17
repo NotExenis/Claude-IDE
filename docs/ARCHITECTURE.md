@@ -38,6 +38,17 @@ permission, command allow-list, standing instructions) and starts the backend. E
 revert), usage. If the account differs from the last assistant reply, the prompt carries a
 transcript built by `agents::transcript` within a character budget.
 
+MCP servers added in Settings (`agents::mcp`, UI in `workbench/mcp_view.rs`, saved as JSON in
+the `mcp_servers` setting) are written to `<data>/mcp/claude.json` (mode 0600, atomic) and passed
+to Claude as `--mcp-config=<file>`, on top of whatever each account configured itself. The app
+never talks to a server; the CLI starts and calls them. Their tool calls go through the same
+ask-after-the-turn flow as commands unless the server is marked "No asking" (`mcp__<name>` in
+`--allowedTools`). Cursor is not given these servers: it uses its own MCP setup.
+"Find servers on this PC" (`agents::mcp::discover`, off the UI thread) reads only the MCP part of
+other programs' configs (Claude Desktop, `~/.claude.json`, Cursor, VS Code, Windsurf, Gemini CLI,
+and the open project's `.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`), never writes to
+them, and adds nothing until the user clicks Add on a listed server.
+
 ## Remote (SSH)
 
 All remote operations are one POSIX `sh` script piped to `ssh <host> sh -s`, so the remote

@@ -181,6 +181,12 @@ impl AgentBackend for ClaudeBackend {
             cmd.arg("--disallowedTools")
                 .args(crate::permissions::removal_rules());
         }
+        if let Some(path) = &req.mcp_config {
+            // `=` form: the flag is variadic and must not swallow what follows.
+            let mut arg = std::ffi::OsString::from("--mcp-config=");
+            arg.push(path);
+            cmd.arg(arg);
+        }
         let allowed: Vec<&String> = req
             .allowed_tools
             .iter()

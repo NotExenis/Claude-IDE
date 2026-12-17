@@ -14,11 +14,12 @@ history** across all of them, switching explicitly whenever you like.
 
 - **Editor**: tree-sitter highlighting for ~17 languages, tabs, find, file tree with a
   right-click menu, project search, command palette, integrated terminal (tabs, search,
-  mouse support), an extensive settings page.
+  mouse support), an extensive settings page, and keyboard shortcuts you can change there.
 - **AI chat**: streaming replies, tool-call cards, diffs and one-click revert of what the
   agent changed, usage meters, retry on another account, and an account switch that replays a
   condensed transcript so the new account has the context. A command allow-list controls what
-  the agent may run.
+  the agent may run. MCP servers (command or HTTP) added in Settings are offered to Claude on
+  every account.
 - **Skills**: a built-in library of short, practical skills (languages, code review, tests,
   debugging...) installed into each account's own config, plus import from a folder or git.
 - **Remote work over SSH**: browse and edit files on a server, search it, open a terminal in

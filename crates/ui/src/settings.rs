@@ -136,6 +136,7 @@ pub const DEFS: &[Def] = &[
     // ---- Editor ----
     b("soft_wrap", "Editor", "Soft wrap", "Wrap long lines instead of scrolling sideways. Not used on files over 2,000 lines (it would freeze the editor).", false),
     b("line_numbers", "Editor", "Line numbers", "Show the line number gutter.", true),
+    n("editor_font_size", "Editor", "Font size", "Text size of the code. Ctrl+mouse wheel over the code changes it too, Ctrl+0 resets it.", 13, 8, 32, 1, "px"),
     n("tab_size", "Editor", "Tab size", "Columns per indent level.", 4, 1, 8, 1, "columns"),
     b("insert_spaces", "Editor", "Indent with spaces", "Insert spaces when you press Tab. Turn off to insert tab characters.", true),
     b("indent_guides", "Editor", "Indent guides", "Draw vertical lines at each indent level.", true),

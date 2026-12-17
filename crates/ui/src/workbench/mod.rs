@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use store::{Account, Chat, Db, Message as ChatMessage, UsageRecord};
 
 mod accounts;
+mod change_preview;
 mod chat;
 mod chat_log;
 mod chat_view;
@@ -20,6 +21,8 @@ mod files;
 mod fs_ops;
 mod gutter;
 mod hosts;
+mod keys_view;
+mod mcp_view;
 mod models;
 mod palette;
 mod remote_ai;
@@ -28,12 +31,52 @@ mod scm;
 mod scm_ops;
 mod scm_view;
 mod search;
+mod search_preview;
 mod settings_view;
 mod sidebar_view;
 mod skills;
 mod terminal_view;
 mod toast;
 mod watch;
+
+/// Wraps a scroll box that sits inside a scrolling page so the mouse wheel over it scrolls
+/// only the box. gpui hands a wheel event to every scroll container under the mouse; the
+/// inner box handles it first (listeners bubble from the innermost element), then this
+/// wrapper stops it before it reaches the page.
+pub(crate) fn own_scroll(id: impl Into<ElementId>, inner: impl IntoElement) -> Stateful<Div> {
+    div()
+        .id(id)
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(inner)
+}
+
+/// Puts an always-visible vertical scroll bar on `area`, a stateful div that scrolls
+/// (`overflow_y_scroll`) and is sized by itself or by the returned wrapper. The bar is
+/// hidden while the content fits. Its scroll position is kept per `id` across renders.
+/// (gpui-component's `overflow_y_scrollbar` fades its bar out when idle, with no per-area
+/// switch, hence this.)
+pub(crate) fn with_scrollbar(
+    id: impl Into<ElementId>,
+    area: Stateful<Div>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
+    let id: ElementId = id.into();
+    let handle = window
+        .use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    div().relative().child(area.track_scroll(&handle)).child(
+        div().absolute().inset_0().child(
+            Scrollbar::new(&handle)
+                .id((id, "bar"))
+                .axis(ScrollbarAxis::Vertical)
+                .mode(ScrollbarMode::Always)
+                .viewport_from_layout(),
+        ),
+    )
+}
 
 actions!(
     workbench,
@@ -43,6 +86,7 @@ actions!(
         CloseTab,
         TogglePalette,
         NewChatAction,
+        ClearChats,
         ToggleChatPane,
         ToggleEdits,
         ShowAccounts,
@@ -54,6 +98,9 @@ actions!(
         DisconnectRemote,
         ToggleTerminal,
         NewTerminal,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         ShowFiles,
         ShowChats,
         FindInFiles,
@@ -65,39 +112,6 @@ actions!(
         DeleteEntry,
     ]
 );
-
-/// The platform's main shortcut modifier, chosen at compile time: Cmd on macOS, Ctrl elsewhere.
-/// (`KeyBinding::new` takes a `&'static str` and does not know `secondary-`.)
-macro_rules! sc {
-    ($k:literal) => {
-        if cfg!(target_os = "macos") {
-            concat!("cmd-", $k)
-        } else {
-            concat!("ctrl-", $k)
-        }
-    };
-}
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new(sc!("s"), Save, Some("Workbench")),
-        KeyBinding::new("f2", RenameEntry, Some("Workbench")),
-        KeyBinding::new(sc!("o"), OpenFolder, Some("Workbench")),
-        KeyBinding::new(sc!("w"), CloseTab, Some("Workbench")),
-        KeyBinding::new(sc!("shift-p"), TogglePalette, Some("Workbench")),
-        KeyBinding::new(sc!("shift-f"), FindInFiles, Some("Workbench")),
-        KeyBinding::new(sc!("p"), QuickOpen, Some("Workbench")),
-        KeyBinding::new(sc!("`"), ToggleTerminal, Some("Workbench")),
-        // Inside the terminal these keys belong to the shell, not to the app.
-        KeyBinding::new("ctrl-w", NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-s", NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-o", NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-shift-f", NoAction, Some("Terminal")),
-        KeyBinding::new("ctrl-p", NoAction, Some("Terminal")),
-        KeyBinding::new("tab", NoAction, Some("Terminal")),
-        KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
-    ]);
-}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Screen {
@@ -196,7 +210,10 @@ pub struct Tab {
     /// Git change markers shown in the gutter, and what they were computed from.
     pub marks: gutter::SharedMarks,
     pub gutter_key: Option<gutter::GutterKey>,
+    /// The find-bar text last acted on, so the editor jumps to a match only when it changes.
+    pub find_query: String,
     pub _sub: Subscription,
+    pub _find: Subscription,
 }
 
 /// The turn currently streaming. Dropping it cancels the CLI process.
@@ -350,6 +367,14 @@ pub struct Workbench {
     /// The last replace that was applied, so it can be undone.
     pub(crate) replace_undo: Option<Vec<crate::workspace::ReplacePlan>>,
     pub(crate) search_running: bool,
+    /// Bumped by every search and every edit of the search box; older searches are stale.
+    pub(crate) search_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The text the shown results were found for (the box may have changed since).
+    pub(crate) search_query: String,
+    /// Ctrl+wheel movement not yet turned into a zoom step (touchpads send small amounts).
+    pub(crate) zoom_wheel: f32,
+    /// Search text to highlight in a file once its tab is open.
+    pub(crate) pending_highlight: Option<(PathBuf, String)>,
     /// Line to jump to once a file finishes opening.
     pub(crate) pending_jump: Option<(PathBuf, usize)>,
     // command palette and quitting
@@ -365,6 +390,16 @@ pub struct Workbench {
     pub(crate) usage_resets: HashMap<i64, (Option<String>, Option<String>)>,
     pub(crate) settings_inputs: HashMap<&'static str, settings_view::SettingInput>,
     pub(crate) settings_notice: String,
+    pub(crate) mcp: mcp_view::McpState,
+    /// "Delete all chats" was asked for and waits for the user's confirmation.
+    pub(crate) clear_chats_armed: bool,
+    // keyboard shortcuts
+    pub(crate) keymap: crate::keymap::Keymap,
+    /// The command whose new shortcut is being recorded (the next key press is taken).
+    pub(crate) recording: Option<&'static str>,
+    pub(crate) keys_notice: String,
+    pub(crate) keys_filter: Entity<InputState>,
+    pub(crate) _key_capture: Subscription,
     // extensions
     pub(crate) ext_root: PathBuf,
     pub(crate) extensions: Vec<::extensions::Installed>,
@@ -476,6 +511,33 @@ impl Workbench {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
         let settings_filter_sub = settings_filter.clone();
         let tool_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bash(git status:*)"));
+        let mcp = mcp_view::McpState::new(&db, &root, window, cx);
+        let keymap = db
+            .get_setting(crate::keymap::SETTING)
+            .ok()
+            .flatten()
+            .map(|t| crate::keymap::Keymap::from_json(&t))
+            .unwrap_or_default();
+        crate::keymap::install(&keymap, cx);
+        let keys_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts…"));
+        cx.subscribe_in(&keys_filter, window, |_, _, ev: &InputEvent, _w, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        // While a shortcut is being recorded, the key press is taken before any binding runs.
+        let me = cx.entity().downgrade();
+        let key_capture = cx.intercept_keystrokes(move |ev, _window, cx| {
+            let k = ev.keystroke.clone();
+            me.update(cx, |this, cx| {
+                if this.recording.is_some() {
+                    cx.stop_propagation();
+                    this.record_key(&k, cx);
+                }
+            })
+            .ok();
+        });
         let host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("user@host or user@host:2222"));
         let model_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter models…"));
@@ -503,7 +565,7 @@ impl Workbench {
         let term_layout = cx.new(|_| Default::default());
         let fs_input = cx.new(|cx| InputState::new(window, cx));
         let search_files_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search in files…  Enter"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search in files…"));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
         cx.subscribe_in(&fs_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -522,10 +584,10 @@ impl Workbench {
         cx.subscribe_in(
             &search_files_input,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.run_search(window, cx);
-                }
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => this.search_as_you_type(window, cx),
+                InputEvent::PressEnter { .. } => this.run_search(window, cx),
+                _ => {}
             },
         )
         .detach();
@@ -715,6 +777,10 @@ impl Workbench {
             replace_key: Default::default(),
             replace_undo: None,
             search_running: false,
+            search_gen: Default::default(),
+            search_query: String::new(),
+            zoom_wheel: 0.,
+            pending_highlight: None,
             pending_jump: None,
             settings,
             ext_root,
@@ -736,6 +802,13 @@ impl Workbench {
             usage_resets: HashMap::new(),
             settings_inputs: HashMap::new(),
             settings_notice: String::new(),
+            mcp,
+            clear_chats_armed: false,
+            keymap,
+            recording: None,
+            keys_notice: String::new(),
+            keys_filter,
+            _key_capture: key_capture,
             remote: None,
             overwrite_ok: None,
             mount: None,
@@ -1090,6 +1163,7 @@ impl Render for Workbench {
                 cx.listener(|this, _: &TogglePalette, window, cx| this.toggle_palette(window, cx)),
             )
             .on_action(cx.listener(|this, _: &NewChatAction, _w, cx| this.new_chat(cx)))
+            .on_action(cx.listener(|this, _: &ClearChats, _w, cx| this.ask_clear_chats(cx)))
             .on_action(cx.listener(|this, _: &ToggleChatPane, _w, cx| {
                 this.show_chat = !this.show_chat;
                 cx.notify();
@@ -1107,6 +1181,9 @@ impl Render for Workbench {
             .on_action(
                 cx.listener(|this, _: &NewTerminal, window, cx| this.restart_terminal(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ZoomIn, _w, cx| this.zoom_editor(1, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _w, cx| this.zoom_editor(-1, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _w, cx| this.zoom_editor(0, cx)))
             .on_action(cx.listener(|this, _: &DisconnectRemote, window, cx| {
                 this.disconnect_remote(window, cx)
             }))
@@ -1185,6 +1262,7 @@ impl Render for Workbench {
             .children(self.view_toasts(cx))
             .children(self.view_scm_diff_popup(window, cx))
             .children(self.view_palette(window, cx))
+            .children(self.dev_search_preview(cx))
             .children(self.view_model_picker(window, cx))
             .children(self.view_remote_dialog(window, cx))
             .children(self.view_ext_picker(cx))
@@ -1198,23 +1276,4 @@ pub enum FsKind {
     NewFolder,
     Rename,
     Delete,
-}
-
-#[cfg(test)]
-mod key_tests {
-    #[core::prelude::v1::test]
-    fn workbench_shortcuts_parse_with_the_parser_the_app_uses() {
-        // KeyBinding::new panics at startup on a string Keystroke::parse rejects.
-        for k in [
-            sc!("s"),
-            sc!("o"),
-            sc!("w"),
-            sc!("shift-p"),
-            sc!("shift-f"),
-            sc!("`"),
-            "f2",
-        ] {
-            assert!(gpui_kit::Keystroke::parse(k).is_ok(), "{k}");
-        }
-    }
 }

@@ -284,7 +284,28 @@ fn make_symlink(target: &Path, link: &Path, is_dir: bool) -> io::Result<()> {
 pub struct SearchHit {
     pub path: PathBuf,
     pub line: usize,
+    /// The line trimmed, for the results list.
     pub text: String,
+    /// The lines around it as they are in the file (for the hover preview): up to
+    /// `CONTEXT_LINES` before, the matching line itself, then up to `CONTEXT_LINES` after.
+    /// Remote search gives only the matching line.
+    pub context: Vec<String>,
+    /// 0-based line number of `context[0]`.
+    pub context_start: usize,
+}
+
+/// Lines of context kept on each side of a search hit.
+pub const CONTEXT_LINES: usize = 2;
+
+/// The lines `line - CONTEXT_LINES ..= line + CONTEXT_LINES` (clamped), each cut to 160
+/// characters, tabs shown as four spaces.
+fn context_around(lines: &[&str], line: usize) -> Vec<String> {
+    let start = line.saturating_sub(CONTEXT_LINES);
+    let end = (line + CONTEXT_LINES + 1).min(lines.len());
+    lines[start..end]
+        .iter()
+        .map(|l| l.replace('\t', "    ").chars().take(160).collect())
+        .collect()
 }
 
 /// A planned change to one file from "replace in files".
@@ -372,10 +393,55 @@ pub fn plan_replace(root: &Path, query: &str, replacement: &str) -> Vec<ReplaceP
     plans
 }
 
+/// Byte ranges in `text` that match `query` ignoring case, left to right, not overlapping.
+/// Works on whole characters, so ranges always fall on character boundaries.
+pub fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut i = 0;
+    while i < text.len() {
+        let (mut k, mut end) = (0, i);
+        'chars: for (off, c) in text[i..].char_indices() {
+            for lc in c.to_lowercase() {
+                if needle.get(k) != Some(&lc) {
+                    break 'chars;
+                }
+                k += 1;
+            }
+            end = i + off + c.len_utf8();
+            if k == needle.len() {
+                break;
+            }
+        }
+        if k == needle.len() {
+            out.push(i..end);
+            i = end;
+        } else {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out
+}
+
 /// Case-insensitive substring search over the text files under `root`.
 /// Skips ignored folders, symlinked folders, binaries and large files. Returns the
 /// hits (path, then line order) and whether the `max_hits` limit cut it short.
+#[cfg(test)]
 pub fn search_files(root: &Path, query: &str, max_hits: usize) -> (Vec<SearchHit>, bool) {
+    search_files_until(root, query, max_hits, &|| false)
+}
+
+/// `search_files` that gives up (returning what it has) as soon as `stop()` is true; checked
+/// before every file, so a search made stale by more typing does not keep the disk busy.
+pub fn search_files_until(
+    root: &Path,
+    query: &str,
+    max_hits: usize,
+    stop: &dyn Fn() -> bool,
+) -> (Vec<SearchHit>, bool) {
     let needle = query.to_lowercase();
     let hidden = filter().hidden;
     let search_limit = SEARCH_FILE.load(std::sync::atomic::Ordering::Relaxed);
@@ -392,6 +458,9 @@ pub fn search_files(root: &Path, query: &str, max_hits: usize) -> (Vec<SearchHit
         entries.sort_by_key(|e| e.file_name());
         let mut subdirs = Vec::new();
         for e in entries {
+            if stop() {
+                return (hits, false);
+            }
             let Ok(ft) = e.file_type() else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
@@ -416,7 +485,8 @@ pub fn search_files(root: &Path, query: &str, max_hits: usize) -> (Vec<SearchHit
             let Ok(text) = String::from_utf8(bytes) else {
                 continue;
             };
-            for (line, l) in text.lines().enumerate() {
+            let lines: Vec<&str> = text.lines().collect();
+            for (line, l) in lines.iter().enumerate() {
                 if l.to_lowercase().contains(&needle) {
                     if hits.len() >= max_hits {
                         return (hits, true);
@@ -426,6 +496,8 @@ pub fn search_files(root: &Path, query: &str, max_hits: usize) -> (Vec<SearchHit
                         path: e.path(),
                         line,
                         text: shown,
+                        context: context_around(&lines, line),
+                        context_start: line.saturating_sub(CONTEXT_LINES),
                     });
                 }
             }
@@ -470,6 +542,30 @@ pub fn language_name(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn context_is_clamped_and_tidied() {
+        let lines = ["a", "b", "\tc", "d", "e", "f"];
+        assert_eq!(context_around(&lines, 2), ["a", "b", "    c", "d", "e"]);
+        assert_eq!(context_around(&lines, 0), ["a", "b", "    c"]);
+        assert_eq!(context_around(&lines, 5), ["d", "e", "f"]);
+        let long = "x".repeat(500);
+        assert_eq!(context_around(&[long.as_str()], 0)[0].len(), 160);
+    }
+
+    #[core::prelude::v1::test]
+    fn finds_matches_ignoring_case() {
+        assert_eq!(match_ranges("Foo foo FOO", "foo"), [0..3, 4..7, 8..11]);
+        assert_eq!(match_ranges("aaaa", "aa"), [0..2, 2..4]);
+        assert!(match_ranges("abc", "").is_empty());
+        assert!(match_ranges("abc", "abcd").is_empty());
+        // Ranges fall on character boundaries with multi-byte text.
+        let t = "Ärger ärger";
+        let r = match_ranges(t, "ÄRGER");
+        assert_eq!(r.len(), 2);
+        assert_eq!(&t[r[1].clone()], "ärger");
+        assert_eq!(match_ranges("x😀y😀", "😀"), [1..5, 6..10]);
+    }
 
     fn tempdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("claude-ide-test-{tag}-{}", std::process::id()));
@@ -688,10 +784,16 @@ mod tests {
             (hits[0].line, hits[0].text.as_str()),
             (1, "let Needle = 1;")
         );
+        // Context: the line before (no line 0 before it) and nothing after the last line.
+        assert_eq!(hits[0].context, ["fn main() {}", "let Needle = 1;"]);
+        assert_eq!(hits[0].context_start, 0);
         assert_eq!(hits[1].path, d.join("src/b.txt"));
         let (hits, truncated) = search_files(&d, "needle", 1);
         assert_eq!(hits.len(), 1);
         assert!(truncated);
         assert!(search_files(&d, "  ", 10).0.is_empty());
+        // A search that is told to stop gives up straight away.
+        assert!(search_files_until(&d, "needle", 100, &|| true).0.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

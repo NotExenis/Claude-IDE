@@ -138,6 +138,9 @@ pub struct RunRequest {
     /// Standing instructions for the agent (empty = none). Claude gets them as an extra
     /// system prompt; Cursor gets them in front of the first prompt of a new session.
     pub instructions: String,
+    /// File with extra MCP servers for the CLI (see `mcp::write_claude_config`). Claude only;
+    /// Cursor ignores it.
+    pub mcp_config: Option<PathBuf>,
 }
 
 #[cfg(test)]

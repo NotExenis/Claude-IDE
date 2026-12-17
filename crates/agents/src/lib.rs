@@ -4,6 +4,7 @@ pub mod claude;
 pub mod cursor;
 mod event;
 mod exe;
+pub mod mcp;
 mod permissions;
 mod process;
 pub mod transcript;

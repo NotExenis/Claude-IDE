@@ -428,6 +428,7 @@ impl Workbench {
             if let Some(line) = line {
                 self.jump_to(i, line, window, cx);
             }
+            self.apply_pending_highlight(cx);
             return;
         }
         self.pending_jump = line.map(|l| (path.clone(), l));
@@ -449,6 +450,147 @@ impl Workbench {
             .ok();
         })
         .detach();
+    }
+
+    /// Middle click on a search result or a changed file: opens the file in a tab behind the
+    /// current one (like a background tab in a browser), with the cursor on `line` if given.
+    pub(crate) fn open_file_background(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.iter().any(|t| t.path == path) {
+            self.keep_tab_at(&path, line, window, cx);
+            return;
+        }
+        let remote = self.remote.clone();
+        let p = path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = bridge::run(async move { read_text(remote, &p).await })
+                .await
+                .and_then(|r| r);
+            this.update_in(cx, |this, window, cx| match res {
+                Ok((text, stamp)) => {
+                    let current = this.tabs.get(this.active).map(|t| t.path.clone());
+                    // Not the pending jump of another open: that one belongs to its own tab.
+                    let jump = this.pending_jump.take();
+                    this.add_tab(path.clone(), text, stamp, false, window, cx);
+                    this.pending_jump = jump;
+                    if let Some(i) =
+                        current.and_then(|c| this.tabs.iter().position(|t| t.path == c))
+                    {
+                        this.active = i;
+                    }
+                    this.keep_tab_at(&path, line, window, cx);
+                }
+                Err(e) => {
+                    this.flag_if_lost(&e);
+                    this.editor_notice = format!("{}: {e}", file_name(&path));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Called whenever an editor changes. When its find bar's text changed, jump to the
+    /// nearest match right away (the find bar itself only moves on Enter). Cheap otherwise:
+    /// one string comparison.
+    fn find_as_you_type(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let (query, active) = {
+            let s = editor.read(cx).search_session();
+            (s.query.clone(), s.is_active())
+        };
+        let id = editor.entity_id();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.editor.entity_id() == id) else {
+            return;
+        };
+        if !active || query == tab.find_query {
+            return;
+        }
+        tab.find_query = query.clone();
+        if query.is_empty() {
+            return;
+        }
+        // In an observer the editor is not being updated, so it can be updated here. Defer
+        // anyway: the change that triggered this may still be in progress on the stack.
+        let editor = editor.clone();
+        cx.defer(move |cx| {
+            editor.update(cx, |s, cx| {
+                s.next_search_match(cx);
+            });
+        });
+    }
+
+    /// Keeps the project-search highlights in open files in step with the search box, like
+    /// VS Code: a new search re-marks them, a cleared one (`None`) removes them. Only tabs
+    /// showing project-search highlights are touched (search active without the find bar,
+    /// which only `apply_pending_highlight` sets up); an open find bar belongs to the user.
+    pub(crate) fn sync_search_highlights(&mut self, query: Option<&str>, cx: &mut Context<Self>) {
+        let query = query.filter(|q| !q.is_empty());
+        for t in &mut self.tabs {
+            let s = t.editor.read(cx).search_session();
+            if !s.is_active() || s.open {
+                continue;
+            }
+            let editor = t.editor.clone();
+            match query {
+                Some(q) => {
+                    // No find-as-you-type jump: the user is in the search panel, not here.
+                    t.find_query = q.to_string();
+                    let q = q.to_string();
+                    editor.update(cx, |s, cx| s.set_search_query(q, true, cx));
+                }
+                None => editor.update(cx, |s, cx| s.close_search(cx)),
+            }
+        }
+    }
+
+    /// Highlights the search text in a file opened from the search results, once its tab
+    /// exists: every match is marked, without opening the find bar, so typing still goes to
+    /// the code. The marks stay until the search box changes or is cleared (or the find bar
+    /// is opened and closed). Case-insensitive, like the project search.
+    fn apply_pending_highlight(&mut self, cx: &mut Context<Self>) {
+        let Some((path, query)) = self.pending_highlight.clone() else {
+            return;
+        };
+        let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) else {
+            return;
+        };
+        if query.is_empty() {
+            self.pending_highlight = None;
+            return;
+        }
+        // The cursor is already on the hit's line: no find-as-you-type jump for this query.
+        t.find_query = query.clone();
+        let editor = t.editor.clone();
+        self.pending_highlight = None;
+        editor.update(cx, |s, cx| s.set_search_query(query, true, cx));
+    }
+
+    /// Keeps an open tab (no longer a preview) and puts its cursor on `line` if given, without
+    /// switching to it or taking focus.
+    fn keep_tab_at(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
+            t.preview = false;
+            let editor = t.editor.clone();
+            if let Some(line) = line {
+                editor.update(cx, |s, cx| {
+                    s.set_cursor_position(Position::new(line as u32, 0), window, cx)
+                });
+            }
+            cx.notify();
+        }
+        self.apply_pending_highlight(cx);
     }
 
     /// Single click in the tree: shows the file in the preview tab, replacing the previous
@@ -583,6 +725,7 @@ impl Workbench {
                     }
                 },
             );
+        let editor_for_find = editor.clone();
         let new_tab = Tab {
             path,
             editor,
@@ -596,7 +739,11 @@ impl Workbench {
             applied: config,
             marks,
             gutter_key: None,
+            find_query: String::new(),
             _sub: sub,
+            _find: cx.observe(&editor_for_find, |this, editor, cx| {
+                this.find_as_you_type(&editor, cx)
+            }),
         };
         // A preview takes the place of the previous preview, if there is one.
         match self
@@ -619,6 +766,7 @@ impl Workbench {
                 self.jump_to(self.active, line, window, cx);
             }
         }
+        self.apply_pending_highlight(cx);
         cx.notify();
     }
 

@@ -58,6 +58,11 @@ impl Workbench {
             item("Find in files", &["search", "grep"], FindInFiles),
             item("New chat", &["conversation"], NewChatAction),
             item("Show chat list", &["conversations", "history"], ShowChats),
+            item(
+                "Delete all chats…",
+                &["clear", "conversations", "history", "remove", "wipe"],
+                ClearChats,
+            ),
             item("Show file tree", &["explorer", "files"], ShowFiles),
             item("Toggle chat panel", &["hide", "show"], ToggleChatPane),
             item("Toggle agent edits", &["permission", "ai"], ToggleEdits),
@@ -84,6 +89,13 @@ impl Workbench {
                 ToggleTerminal,
             ),
             item("New terminal shell", &["restart", "shell"], NewTerminal),
+            item(
+                "Zoom in (code)",
+                &["font", "bigger", "larger", "size"],
+                ZoomIn,
+            ),
+            item("Zoom out (code)", &["font", "smaller", "size"], ZoomOut),
+            item("Reset zoom (code)", &["font", "size", "default"], ZoomReset),
         ];
         let files = self.palette_files.clone();
         let root = self.workspace.clone().unwrap_or_default();

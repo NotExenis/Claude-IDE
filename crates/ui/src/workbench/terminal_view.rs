@@ -998,6 +998,13 @@ impl Workbench {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.switch_terminal(id, window, cx)
                             }))
+                            .on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_terminal(id, window, cx)
+                                }),
+                            )
                             .child(title)
                             .child(
                                 crate::widgets::icon_button(
