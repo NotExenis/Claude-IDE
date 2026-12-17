@@ -307,61 +307,13 @@ impl Workbench {
             .child(
                 self.sidebar_header(
                     "Chats",
-                    div()
-                        .flex()
-                        .items_center()
-                        .children((!self.chats.is_empty()).then(|| {
-                            icon_button("clear-chats", IconName::Trash, "Delete all chats")
-                                .on_click(cx.listener(|this, _, _w, cx| this.ask_clear_chats(cx)))
-                        }))
-                        .child(
-                            icon_button("new-chat", IconName::Plus, "New chat")
-                                .on_click(cx.listener(|this, _, _w, cx| this.new_chat(cx))),
-                        ),
+                    div().flex().items_center().child(
+                        icon_button("new-chat", IconName::Plus, "New chat")
+                            .on_click(cx.listener(|this, _, _w, cx| this.new_chat(cx))),
+                    ),
                     &theme,
                 ),
             )
-            .children((self.clear_chats_armed && !self.chats.is_empty()).then(|| {
-                let n = self.chats.len();
-                div()
-                    .mx_3()
-                    .mb_2()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.danger.opacity(0.5))
-                    .bg(theme.danger.opacity(0.08))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_sm().child(format!(
-                        "Delete all {n} chat{}? Their messages are removed for good.",
-                        if n == 1 { "" } else { "s" }
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("clear-chats-yes")
-                                    .small()
-                                    .danger()
-                                    .label("Delete all")
-                                    .on_click(
-                                        cx.listener(|this, _, _w, cx| this.clear_all_chats(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("clear-chats-no")
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.clear_chats_armed = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-            }))
             .child(
                 div()
                     .px_3()

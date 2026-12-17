@@ -58,11 +58,6 @@ impl Workbench {
             item("Find in files", &["search", "grep"], FindInFiles),
             item("New chat", &["conversation"], NewChatAction),
             item("Show chat list", &["conversations", "history"], ShowChats),
-            item(
-                "Delete all chats…",
-                &["clear", "conversations", "history", "remove", "wipe"],
-                ClearChats,
-            ),
             item("Show file tree", &["explorer", "files"], ShowFiles),
             item("Toggle chat panel", &["hide", "show"], ToggleChatPane),
             item("Toggle agent edits", &["permission", "ai"], ToggleEdits),

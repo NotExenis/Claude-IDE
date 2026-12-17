@@ -322,12 +322,6 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes every chat with its messages and CLI session ids. Returns how many chats there
-    /// were. Accounts, settings and usage are kept.
-    pub fn delete_all_chats(&self) -> Result<usize> {
-        Ok(self.conn.execute("DELETE FROM chats", [])?)
-    }
-
     pub fn add_message(
         &self,
         chat_id: i64,
@@ -485,32 +479,6 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn delete_all_chats_keeps_accounts_and_settings() {
-        let db = Db::open_in_memory().unwrap();
-        let acc = db.add_account("a", Provider::Claude, "/tmp/a").unwrap();
-        db.set_setting("k", "v").unwrap();
-        for t in ["one", "two"] {
-            let c = db.create_chat(t).unwrap();
-            db.add_message(c.id, Role::User, "hi", Some(&acc)).unwrap();
-            db.set_session(c.id, acc.id, "/w", "sess").unwrap();
-        }
-        assert_eq!(db.delete_all_chats().unwrap(), 2);
-        assert!(db.list_chats().unwrap().is_empty());
-        let left: i64 = db
-            .conn
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM messages) + (SELECT COUNT(*) FROM chat_sessions)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(left, 0);
-        assert_eq!(db.list_accounts().unwrap().len(), 1);
-        assert_eq!(db.get_setting("k").unwrap().as_deref(), Some("v"));
-        assert_eq!(db.delete_all_chats().unwrap(), 0);
-    }
 
     #[test]
     fn ssh_hosts_crud_and_unique() {

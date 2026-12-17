@@ -90,7 +90,6 @@ actions!(
         CloseTab,
         TogglePalette,
         NewChatAction,
-        ClearChats,
         ToggleChatPane,
         ToggleEdits,
         ShowAccounts,
@@ -400,8 +399,6 @@ pub struct Workbench {
     pub(crate) settings_inputs: HashMap<&'static str, settings_view::SettingInput>,
     pub(crate) settings_notice: String,
     pub(crate) mcp: mcp_view::McpState,
-    /// "Delete all chats" was asked for and waits for the user's confirmation.
-    pub(crate) clear_chats_armed: bool,
     // keyboard shortcuts
     pub(crate) keymap: crate::keymap::Keymap,
     /// Recently opened local folders, newest first (welcome screen).
@@ -884,7 +881,6 @@ impl Workbench {
             settings_inputs: HashMap::new(),
             settings_notice: String::new(),
             mcp,
-            clear_chats_armed: false,
             keymap,
             recent,
             recording: None,
@@ -1241,7 +1237,6 @@ impl Render for Workbench {
                 cx.listener(|this, _: &TogglePalette, window, cx| this.toggle_palette(window, cx)),
             )
             .on_action(cx.listener(|this, _: &NewChatAction, _w, cx| this.new_chat(cx)))
-            .on_action(cx.listener(|this, _: &ClearChats, _w, cx| this.ask_clear_chats(cx)))
             .on_action(cx.listener(|this, _: &ToggleChatPane, _w, cx| this.toggle_chat_pane(cx)))
             .on_action(cx.listener(|this, _: &ToggleEdits, _w, cx| this.toggle_edits(cx)))
             .on_action(cx.listener(|this, _: &ShowAccounts, _w, cx| {

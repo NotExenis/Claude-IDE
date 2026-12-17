@@ -75,31 +75,6 @@ impl Workbench {
         self.refresh_chats(cx);
     }
 
-    /// Shows the chat list with a confirmation bar for deleting every chat.
-    pub(crate) fn ask_clear_chats(&mut self, cx: &mut Context<Self>) {
-        self.show_sidebar(super::SidebarMode::Chats, cx);
-        self.clear_chats_armed = !self.chats.is_empty();
-        cx.notify();
-    }
-
-    /// Deletes every chat (after the user confirmed). A running turn is stopped first.
-    pub(crate) fn clear_all_chats(&mut self, cx: &mut Context<Self>) {
-        self.clear_chats_armed = false;
-        self.run = None;
-        match self.db.delete_all_chats() {
-            Ok(n) => {
-                self.current = None;
-                self.messages.clear();
-                self.changes.clear();
-                self.changes_chat = None;
-                self.notice = format!("Deleted {n} chat{}.", if n == 1 { "" } else { "s" });
-            }
-            Err(e) => self.notice = format!("Could not delete the chats: {e}"),
-        }
-        self.refresh_chats(cx);
-        cx.notify();
-    }
-
     /// Why a `/skill` message cannot run on this account, if it cannot.
     fn skill_problem(&self, text: &str, account: &Account) -> Option<String> {
         let (skill, _) = skills::find_invocation(&self.library, text)?;

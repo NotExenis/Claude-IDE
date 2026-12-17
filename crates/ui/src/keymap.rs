@@ -225,14 +225,6 @@ pub static COMMANDS: &[Command] = &[
         wb::ToggleEdits
     ),
     cmd!(
-        "clear_chats",
-        "Delete all chats…",
-        "Chat",
-        "",
-        false,
-        wb::ClearChats
-    ),
-    cmd!(
         "clone",
         "Clone repository",
         "Git and remote",
