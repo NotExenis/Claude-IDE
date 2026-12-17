@@ -1,6 +1,7 @@
 //! Provider adapters that drive the official CLIs. No UI code here.
 mod backend;
 pub mod claude;
+pub mod codex;
 pub mod cursor;
 mod event;
 mod exe;

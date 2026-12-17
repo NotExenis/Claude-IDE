@@ -9,11 +9,12 @@ use tokio::sync::mpsc;
 
 /// Starts `cmd` (already configured with args, env and cwd) and streams the
 /// events `parse` extracts from each stdout line. `name` is used in error text.
+/// `parse` may keep state between lines (it is called in order, on one task).
 pub(crate) fn spawn_cli(
     mut cmd: Command,
     name: &'static str,
     prompt: String,
-    parse: fn(&str) -> Vec<AgentEvent>,
+    mut parse: impl FnMut(&str) -> Vec<AgentEvent> + Send + 'static,
 ) -> std::io::Result<Run> {
     crate::exe::quiet(&mut cmd);
     let mut child = cmd

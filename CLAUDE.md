@@ -25,7 +25,7 @@ claude-ide/
   Cargo.toml            # workspace
   crates/
     store/              # SQLite schema, migrations, accounts + chat history. No UI, no process code.
-    agents/             # AgentBackend trait + Claude and Cursor CLI adapters, event parsing. No UI.
+    agents/             # AgentBackend trait + Claude, Cursor and Codex CLI adapters, event parsing. No UI.
     remote/             # (M7, S1/S2 built) SSH hosts, connection multiplexing, remote file ops. No UI.
     skills/             # skill parsing/validation, bundled skills (bundled/<name>/SKILL.md), folder import, per-account sync. No UI.
     extensions/         # (M9) extension packages: manifest, install-time checks, sandboxed WASM runtime (wasmi), snippets/theme validation. No UI.
@@ -41,7 +41,7 @@ Dependency direction: `ui -> extensions`, `ui -> agents`, `ui -> store`, `ui -> 
 
 1. **App owns the history.** The SQLite DB is the source of truth for chats. CLI-native session IDs are stored as metadata only and are never relied on for continuity.
 2. **Account switch = new CLI session** seeded with a condensed transcript from our DB. Never assume a session can be resumed on another account or provider.
-3. **Account isolation:** each account has its own directory under the app data dir. Claude accounts run with `CLAUDE_CONFIG_DIR=<account dir>`. Cursor's login is stored in the system keyring and cannot be isolated by env vars (verified), so only one Cursor account is supported; `CURSOR_CONFIG_DIR` isolates settings only. Never share or copy credential files between accounts.
+3. **Account isolation:** each account has its own directory under the app data dir. Claude accounts run with `CLAUDE_CONFIG_DIR=<account dir>`. Cursor's login is stored in the system keyring and cannot be isolated by env vars (verified), so only one Cursor account is supported; `CURSOR_CONFIG_DIR` isolates settings only. OpenAI accounts run the Codex CLI with `CODEX_HOME=<account dir>` (its login, file or keyring, is keyed by that path, so several work) and with `OPENAI_API_KEY`/`CODEX_API_KEY` removed from the environment. Never share or copy credential files between accounts.
 4. **Credentials:** never read, parse, log, copy, or transmit OAuth tokens or credential files. Login is done by the user through the official CLI's own login flow. The app only launches the CLI with the right environment.
 5. **Provider abstraction:** everything provider-specific lives behind `trait AgentBackend` in `crates/agents`. It emits a provider-neutral `AgentEvent` stream (text delta, tool call, tool result, diff/edit, usage/rate-limit notice, error, done). The UI only sees `AgentEvent`.
 6. **CLI output is unstable.** Parse defensively: unknown event types are logged and ignored, never panic. Keep parsers isolated in one module per provider with fixture-based tests from recorded real output.

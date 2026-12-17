@@ -10,9 +10,9 @@
 </p>
 
 A fast, native code editor with a built-in AI chat, written in Rust. It does not talk to any
-AI service itself: it drives the command-line tools you already have (`claude`, `cursor-agent`)
+AI service itself: it drives the command-line tools you already have (`claude`, `cursor-agent`, `codex`)
 as subprocesses, each signed in under your own account. That lets you keep **several
-accounts** (for example two Claude subscriptions and a Cursor one) and **one shared chat
+accounts** (for example two Claude subscriptions, a Cursor one and a ChatGPT one) and **one shared chat
 history** across all of them, switching explicitly whenever you like.
 
 > **Status: early.** Developed and used daily on Linux. Windows and macOS are being brought
@@ -81,6 +81,7 @@ history** across all of them, switching explicitly whenever you like.
 | Editor, chat, terminal, skills, extensions | works (developed here) | type-checks; **not yet run** | core crates compile; UI not yet built |
 | Claude CLI | yes | yes (native installer) | yes |
 | Cursor CLI | yes | **no** (Cursor ships no Windows CLI) | yes |
+| OpenAI Codex CLI (ChatGPT sign-in) | yes (**not yet tried with a real account**) | OpenAI calls native Windows experimental | yes |
 | SSH remote (files, search, terminal) | yes | yes, **key/agent logins only** (OpenSSH for Windows cannot share a connection) | yes |
 | AI on remote folders (`sshfs`) | yes | no | needs macFUSE (untested) |
 
@@ -134,7 +135,7 @@ Optional: the OpenSSH client (Windows feature) for remote work.
 
 **macOS**: Xcode command line tools (Metal is used for rendering).
 
-Optional runtime tools: the `claude` CLI, `cursor-agent`, `git` (skill and extension import),
+Optional runtime tools: the `claude` CLI, `cursor-agent`, `codex` (`npm install -g @openai/codex`), `git` (skill and extension import),
 `ssh`, and `sshfs` (AI on remote folders; Linux/macOS).
 
 ## Layout
@@ -142,7 +143,7 @@ Optional runtime tools: the `claude` CLI, `cursor-agent`, `git` (skill and exten
 ```
 crates/
   ui/          the application (gpui)
-  agents/      Claude and Cursor CLI adapters, provider-neutral event stream
+  agents/      Claude, Cursor and Codex CLI adapters, provider-neutral event stream
   store/       SQLite: accounts, chats, settings
   skills/      skill parsing, bundled skills, import, per-account sync
   terminal/    shell in a PTY + VT emulation

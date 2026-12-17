@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a54"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Let me look at the files."}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'ls -la'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'ls -la'","aggregated_output":"total 8\nsrc\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"bash -lc 'cat missing.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"bash -lc 'cat missing.txt'","aggregated_output":"cat: missing.txt: No such file or directory\n","exit_code":1,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":"src/main.rs","kind":"update"},{"path":"notes.txt","kind":"add"}],"status":"completed"}}
+{"type":"item.started","item":{"id":"item_4","type":"todo_list","items":[{"text":"Edit main.rs","completed":true}]}}
+{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"Done: I edited main.rs and created notes.txt."}}
+{"type":"turn.completed","usage":{"input_tokens":20431,"cached_input_tokens":15360,"output_tokens":212,"reasoning_output_tokens":64}}

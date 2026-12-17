@@ -206,7 +206,7 @@ impl Workbench {
             list = list.child(widgets::empty_state(
                 IconName::CircleUser,
                 "No accounts yet",
-                "Add one below. Each Claude account signs in through its own isolated CLI folder.",
+                "Add one below. Each account signs in through its own isolated CLI folder.",
                 &theme,
             ));
         }
@@ -292,7 +292,7 @@ impl Workbench {
             .p_8()
             .child(widgets::page_header(
                 "Accounts",
-                "Accounts sign in through the official Claude or Cursor CLI. Passwords and tokens never pass through this app. Cursor keeps one machine-wide login, so only one Cursor account can be added.",
+                "Accounts sign in through the official Claude, Cursor or OpenAI Codex CLI. Passwords and tokens never pass through this app. Cursor keeps one machine-wide login, so only one Cursor account can be added.",
                 widgets::icon_button("back", IconName::X, "Close").on_click(cx.listener(
                     |this, _, _w, cx| {
                         this.screen = Screen::Workbench;
@@ -337,6 +337,16 @@ impl Workbench {
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_account(Provider::Cursor, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-codex")
+                                    .icon(Icon::new(IconName::Plus))
+                                    .label("OpenAI")
+                                    .disabled(!can_add)
+                                    .tooltip("Add a ChatGPT account (signs in through OpenAI's Codex CLI)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_account(Provider::Codex, window, cx)
                                     })),
                             ),
                     ),

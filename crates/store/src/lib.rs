@@ -14,6 +14,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Provider {
     Claude,
     Cursor,
+    /// OpenAI's Codex CLI, signed in with a ChatGPT plan.
+    Codex,
 }
 
 impl Provider {
@@ -21,6 +23,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Cursor => "cursor",
+            Provider::Codex => "codex",
         }
     }
     /// Human-readable name for the UI.
@@ -28,12 +31,14 @@ impl Provider {
         match self {
             Provider::Claude => "Claude",
             Provider::Cursor => "Cursor",
+            Provider::Codex => "OpenAI",
         }
     }
     /// Unknown values fall back to Claude.
     fn parse(s: &str) -> Self {
         match s {
             "cursor" => Provider::Cursor,
+            "codex" => Provider::Codex,
             _ => Provider::Claude,
         }
     }
@@ -524,7 +529,14 @@ mod tests {
     fn provider_round_trips() {
         let db = Db::open_in_memory().unwrap();
         db.add_account("c", Provider::Cursor, "/x/c").unwrap();
-        assert_eq!(db.list_accounts().unwrap()[0].provider, Provider::Cursor);
+        db.add_account("o", Provider::Codex, "/x/o").unwrap();
+        let providers: Vec<_> = db
+            .list_accounts()
+            .unwrap()
+            .iter()
+            .map(|a| a.provider)
+            .collect();
+        assert_eq!(providers, [Provider::Cursor, Provider::Codex]);
     }
 
     #[test]

@@ -348,8 +348,8 @@ impl Workbench {
             None
         };
         let turns = turns_of(&prior);
-        // Cursor has no per-account skills folder here, so skills are always inlined.
-        let inline_skills = account.provider == Provider::Cursor;
+        // Skills are synced into Claude accounts only; other providers get them inlined.
+        let inline_skills = account.provider != Provider::Claude;
         let prompt = if resume.is_some() || turns.is_empty() {
             if inline_skills {
                 skills::expand_invocation(&self.library, &text).unwrap_or(text)

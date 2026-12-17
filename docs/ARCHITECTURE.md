@@ -4,7 +4,7 @@
 
 1. **CLIs, not APIs.** AI access goes through the vendors' official command-line tools run as
    subprocesses. No API keys, no direct HTTP to vendors, no token handling. Each account gets an
-   isolated config directory (`CLAUDE_CONFIG_DIR` for Claude).
+   isolated config directory (`CLAUDE_CONFIG_DIR` for Claude, `CODEX_HOME` for OpenAI Codex).
 2. **The app owns the history.** SQLite is the source of truth for chats. A CLI's own session id is
    metadata for resuming on the same account only. Switching account starts a fresh CLI session
    seeded with a condensed transcript from our database.
@@ -20,7 +20,7 @@
 | crate | role | depends on |
 |---|---|---|
 | `store` | SQLite schema, accounts, chats, settings. No UI/process code | rusqlite |
-| `agents` | `AgentBackend`, Claude and Cursor adapters, transcript condenser, CLI discovery | tokio |
+| `agents` | `AgentBackend`, Claude, Cursor and Codex adapters, transcript condenser, CLI discovery | tokio |
 | `skills` | skill parsing/validation, bundled skills, folder/git import, per-account sync, project suggestions | |
 | `terminal` | PTY + `vt100` emulation, snapshots, history search, mouse modes | portable-pty |
 | `remote` | SSH hosts, remote file operations, search, connection checks, sshfs mounts | system `ssh` |
@@ -43,7 +43,7 @@ the `mcp_servers` setting) are written to `<data>/mcp/claude.json` (mode 0600, a
 to Claude as `--mcp-config=<file>`, on top of whatever each account configured itself. The app
 never talks to a server; the CLI starts and calls them. Their tool calls go through the same
 ask-after-the-turn flow as commands unless the server is marked "No asking" (`mcp__<name>` in
-`--allowedTools`). Cursor is not given these servers: it uses its own MCP setup.
+`--allowedTools`). Cursor and Codex are not given these servers: they use their own MCP setup.
 "Find servers on this PC" (`agents::mcp::discover`, off the UI thread) reads only the MCP part of
 other programs' configs (Claude Desktop, `~/.claude.json`, Cursor, VS Code, Windsurf, Gemini CLI,
 and the open project's `.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`), never writes to
