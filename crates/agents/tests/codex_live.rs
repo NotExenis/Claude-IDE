@@ -28,7 +28,7 @@ async fn replies_and_resumes() {
         allow_edits: false,
         model: None,
         allowed_tools: Vec::new(),
-        allow_removals: false,
+        approved_removals: Vec::new(),
         allow_shell: false,
         instructions: String::new(),
         mcp_config: None,

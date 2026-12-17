@@ -25,6 +25,7 @@ impl Workbench {
         self.poll_tabs(window, cx);
         self.refresh_gutter(window, cx);
         self.poll_tree(window, cx);
+        self.poll_usage(window, cx);
     }
 
     /// Reads the git state of the open folder (local folders only).

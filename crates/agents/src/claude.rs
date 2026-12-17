@@ -58,6 +58,95 @@ pub struct UsageReport {
     /// When each window resets, as the CLI prints it (a local-time sentence, not parsed).
     pub session_resets: Option<String>,
     pub week_resets: Option<String>,
+    /// The same reset times as unix seconds, when the sentence could be read.
+    pub session_resets_at: Option<i64>,
+    pub week_resets_at: Option<i64>,
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// "4:30pm", "5pm", "17:00" -> (hour, minute).
+fn parse_clock(s: &str) -> Option<(i8, i8)> {
+    let s = s.trim().to_ascii_lowercase();
+    let (body, pm) = match (s.strip_suffix("pm"), s.strip_suffix("am")) {
+        (Some(b), _) => (b.trim(), Some(true)),
+        (_, Some(b)) => (b.trim(), Some(false)),
+        _ => (s.as_str(), None),
+    };
+    let (h, m) = body.split_once(':').unwrap_or((body, "0"));
+    let (h, m): (i8, i8) = (h.parse().ok()?, m.parse().ok()?);
+    if !(0..60).contains(&m) {
+        return None;
+    }
+    let h = match pm {
+        Some(pm) if (1..=12).contains(&h) => h % 12 + if pm { 12 } else { 0 },
+        Some(_) => return None,
+        None if (0..24).contains(&h) => h,
+        None => return None,
+    };
+    Some((h, m))
+}
+
+/// Turns the CLI's reset sentence ("Dec 18, 5pm (Europe/Amsterdam)", "4:30pm (UTC)",
+/// "Jan 2, 2027, 9am (…)") into unix seconds. Without a year the next matching date is used.
+/// Returns `None` for anything it does not recognise.
+pub fn parse_reset_time(text: &str, now: i64) -> Option<i64> {
+    let (when, tz) = match text.split_once('(') {
+        Some((w, rest)) => (w.trim(), rest.split(')').next().map(str::trim)),
+        None => (text.trim(), None),
+    };
+    let tz = match tz {
+        Some(name) => jiff::tz::TimeZone::get(name).ok()?,
+        None => jiff::tz::TimeZone::system(),
+    };
+    let now_zoned = jiff::Timestamp::from_second(now).ok()?.to_zoned(tz.clone());
+    let parts: Vec<&str> = when
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let (clock, date_parts) = parts.split_last()?;
+    let (h, m) = parse_clock(clock)?;
+    let at = |date: jiff::civil::Date| -> Option<i64> {
+        let dt = date.at(h, m, 0, 0);
+        Some(tz.to_zoned(dt).ok()?.timestamp().as_second())
+    };
+    match date_parts {
+        [] => {
+            // Only a time: today, or tomorrow when that time has already passed.
+            let today = now_zoned.date();
+            let t = at(today)?;
+            if t >= now - 60 {
+                Some(t)
+            } else {
+                at(today.tomorrow().ok()?)
+            }
+        }
+        [month_day, rest @ ..] => {
+            let mut md = month_day.split_whitespace();
+            let month = md.next()?.to_ascii_lowercase();
+            let month = MONTHS.iter().position(|m| month.starts_with(m))? as i8 + 1;
+            let day: i8 = md.next()?.parse().ok()?;
+            let year: Option<i16> = match rest {
+                [] => None,
+                [y] => Some(y.parse().ok()?),
+                _ => return None,
+            };
+            let this_year = now_zoned.year();
+            let years = match year {
+                Some(y) => vec![y],
+                None => vec![this_year, this_year + 1],
+            };
+            // The reset is never far in the past: take the first candidate from a day ago on.
+            years
+                .into_iter()
+                .filter_map(|y| jiff::civil::Date::new(y, month, day).ok())
+                .filter_map(at)
+                .find(|t| *t >= now - 86_400)
+        }
+    }
 }
 
 /// Reads the text `claude -p /usage` prints. Unknown lines are ignored.
@@ -99,7 +188,16 @@ pub async fn fetch_usage(dir: &Path) -> Result<UsageReport, Error> {
     )
     .await
     .map_err(|_| Error::Spawn(std::io::Error::other("timed out")))??;
-    let report = parse_usage_text(&String::from_utf8_lossy(&out.stdout));
+    let mut report = parse_usage_text(&String::from_utf8_lossy(&out.stdout));
+    let now = jiff::Timestamp::now().as_second();
+    report.session_resets_at = report
+        .session_resets
+        .as_deref()
+        .and_then(|t| parse_reset_time(t, now));
+    report.week_resets_at = report
+        .week_resets
+        .as_deref()
+        .and_then(|t| parse_reset_time(t, now));
     if report.session_percent.is_none() && report.week_percent.is_none() {
         return Err(Error::Spawn(std::io::Error::other(
             "the CLI did not report usage (is the account signed in?)",
@@ -169,17 +267,15 @@ impl AgentBackend for ClaudeBackend {
         if let Some(id) = &req.resume {
             cmd.args(["--resume", id]);
         }
-        if !req.instructions.trim().is_empty() {
-            // `=` form: text that starts with a dash is still taken as the value.
-            cmd.arg(format!(
-                "--append-system-prompt={}",
-                req.instructions.trim()
-            ));
-        }
-        if !req.allow_removals {
-            // Removals are always asked about, even when every other command is allowed.
-            cmd.arg("--disallowedTools")
-                .args(crate::permissions::removal_rules());
+        // `=` form: text that starts with a dash is still taken as the value.
+        cmd.arg(format!(
+            "--append-system-prompt={}",
+            system_prompt(&req.instructions)
+        ));
+        // Removals are always asked about, even when every other command is allowed.
+        let denied = crate::permissions::removal_rules_except(&req.approved_removals);
+        if !denied.is_empty() {
+            cmd.arg("--disallowedTools").args(denied);
         }
         if let Some(path) = &req.mcp_config {
             // `=` form: the flag is variadic and must not swallow what follows.
@@ -190,7 +286,9 @@ impl AgentBackend for ClaudeBackend {
         let allowed: Vec<&String> = req
             .allowed_tools
             .iter()
-            .filter(|t| req.allow_removals || !crate::permissions::is_removal_rule(t))
+            .filter(|t| {
+                !req.approved_removals.is_empty() || !crate::permissions::is_removal_rule(t)
+            })
             .collect();
         if !allowed.is_empty() {
             // Variadic flag: keep it last so nothing else is read as a tool.
@@ -201,6 +299,16 @@ impl AgentBackend for ClaudeBackend {
         }
         cmd.env("CLAUDE_CONFIG_DIR", &req.config_dir);
         spawn_cli(cmd, "claude", req.prompt, parse_line)
+    }
+}
+
+/// The extra system prompt: how to handle refusals, then the user's standing instructions.
+fn system_prompt(instructions: &str) -> String {
+    let own = instructions.trim();
+    if own.is_empty() {
+        crate::permissions::DENIAL_GUIDANCE.to_owned()
+    } else {
+        format!("{}\n\n{own}", crate::permissions::DENIAL_GUIDANCE)
     }
 }
 
@@ -365,8 +473,16 @@ fn file_change(r: &Value) -> Option<FileChange> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_line, parse_logged_in, parse_usage_text, UsageReport};
+    use super::{parse_line, parse_logged_in, parse_usage_text, system_prompt, UsageReport};
     use crate::event::AgentEvent;
+
+    #[test]
+    fn system_prompt_always_explains_refusals() {
+        let guidance = crate::permissions::DENIAL_GUIDANCE;
+        assert_eq!(system_prompt("  "), guidance);
+        let both = system_prompt(" Use tabs. ");
+        assert!(both.starts_with(guidance) && both.ends_with("\n\nUse tabs."));
+    }
 
     #[test]
     fn parses_recorded_fixture() {
@@ -462,6 +578,41 @@ mod tests {
             parse_usage_text("Current session: 140% used").session_percent,
             None
         );
+    }
+
+    #[test]
+    fn reads_reset_sentences() {
+        use super::parse_reset_time;
+        // 2026-12-17 12:00 UTC.
+        let now = 1_797_508_800;
+        assert_eq!(
+            parse_reset_time("Dec 17, 4:30pm (UTC)", now),
+            Some(now + 4 * 3_600 + 1_800)
+        );
+        assert_eq!(
+            parse_reset_time("Dec 18, 5pm (Europe/Amsterdam)", now),
+            Some(now + 28 * 3_600)
+        );
+        assert_eq!(
+            parse_reset_time("Dec 18, 9pm (Europe/Amsterdam)", now),
+            Some(now + 32 * 3_600)
+        );
+        // Only a clock time: today if still ahead, else tomorrow.
+        assert_eq!(parse_reset_time("1pm (UTC)", now), Some(now + 3_600));
+        assert_eq!(parse_reset_time("11am (UTC)", now), Some(now + 23 * 3_600));
+        assert_eq!(parse_reset_time("12am (UTC)", now), Some(now + 12 * 3_600));
+        // Across the new year.
+        assert_eq!(
+            parse_reset_time("Jan 2, 9am (UTC)", now),
+            Some(1_798_880_400)
+        );
+        assert_eq!(
+            parse_reset_time("Jan 2, 2027, 9am (UTC)", now),
+            Some(1_798_880_400)
+        );
+        assert_eq!(parse_reset_time("soon", now), None);
+        assert_eq!(parse_reset_time("Dec 18, 5pm (Not/AZone)", now), None);
+        assert_eq!(parse_reset_time("Dec 18, 13pm (UTC)", now), None);
     }
 
     #[test]

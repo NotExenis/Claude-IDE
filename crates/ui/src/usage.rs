@@ -25,14 +25,28 @@ pub struct Effective {
     pub rejected: bool,
 }
 
-/// A window exactly as the account reported it. Nothing is estimated here: when a reset time has
-/// passed the number is simply out of date, and the app refreshes it from the account.
+/// A window as the account reported it. Once its reset time has passed the reported number no
+/// longer applies (the window started over), so it is dropped until the account is asked again.
 fn window(fraction: Option<f64>, resets_at: Option<i64>, now: i64) -> Option<Window> {
     let f = fraction?;
+    let resets_in = match resets_at {
+        Some(t) if t <= now => return None,
+        Some(t) => Some(t - now),
+        None => None,
+    };
     Some(Window {
         fraction: f,
-        resets_in: resets_at.filter(|t| *t > now).map(|t| t - now),
+        resets_in,
     })
+}
+
+/// True when a window the record knows a reset time for has reset since `asked` (unix seconds),
+/// so the stored numbers are out of date.
+pub fn reset_since(rec: &UsageRecord, asked: i64, now: i64) -> bool {
+    [rec.five_hour_resets_at, rec.seven_day_resets_at]
+        .into_iter()
+        .flatten()
+        .any(|t| t > asked && t <= now)
 }
 
 pub fn effective(rec: &UsageRecord, now: i64) -> Effective {
@@ -71,12 +85,17 @@ impl Effective {
         }
     }
 
+    /// "5h 15% (2h 10m) · 7d 84% (1d 5h)": use per window and the time until it resets.
     pub fn label(&self) -> String {
-        let pct = |w: Option<Window>| {
-            w.map(|w| format!("{:.0}%", w.fraction * 100.0))
-                .unwrap_or_else(|| "–".into())
+        let part = |w: Option<Window>| match w {
+            Some(Window {
+                fraction,
+                resets_in: Some(s),
+            }) => format!("{:.0}% ({})", fraction * 100.0, fmt_duration(s)),
+            Some(w) => format!("{:.0}%", w.fraction * 100.0),
+            None => "–".into(),
         };
-        format!("5h {} · 7d {}", pct(self.five_hour), pct(self.seven_day))
+        format!("5h {} · 7d {}", part(self.five_hour), part(self.seven_day))
     }
 
     /// The most-used window, for messages like "92% of the 5-hour limit".
@@ -146,14 +165,40 @@ mod tests {
     }
 
     #[test]
-    fn reported_numbers_are_shown_as_received_never_recomputed() {
-        // A reset time in the past does not zero the value: it is stale until the account is asked again.
+    fn a_window_that_has_reset_no_longer_counts() {
+        // The 5-hour window reset at 900: its 99% is over and must not warn.
         let e = effective(&rec(0.99, 0.5, 900, 9_000, "rejected"), 1_000);
-        assert_eq!(e.five_hour.unwrap().fraction, 0.99);
-        assert_eq!(e.five_hour.unwrap().resets_in, None);
+        assert_eq!(e.five_hour, None);
         assert_eq!(e.seven_day.unwrap().resets_in, Some(8_000));
+        assert!(!e.rejected);
+        assert_eq!(e.severity(), Severity::Ok);
         let e = effective(&rec(0.99, 0.5, 2_000, 9_000, "rejected"), 1_000);
         assert!(e.rejected);
+        // Without a known reset time the number is shown as reported.
+        let mut r = rec(0.85, 0.5, 0, 0, "allowed");
+        r.five_hour_resets_at = None;
+        assert_eq!(effective(&r, 1_000).severity(), Severity::Warn);
+    }
+
+    #[test]
+    fn labels_show_time_until_reset() {
+        let e = effective(
+            &rec(0.15, 0.84, 1_000 + 7_800, 1_000 + 104_400, "allowed"),
+            1_000,
+        );
+        assert_eq!(e.label(), "5h 15% (2h 10m) · 7d 84% (1d 5h)");
+        let mut r = rec(0.0, 0.47, 0, 0, "allowed");
+        r.five_hour_resets_at = None;
+        r.seven_day_resets_at = None;
+        assert_eq!(effective(&r, 1_000).label(), "5h 0% · 7d 47%");
+    }
+
+    #[test]
+    fn notices_resets_since_last_asked() {
+        let r = rec(0.5, 0.5, 2_000, 9_000, "allowed");
+        assert!(!reset_since(&r, 1_000, 1_500));
+        assert!(reset_since(&r, 1_000, 2_000));
+        assert!(!reset_since(&r, 2_100, 2_500));
     }
 
     #[test]

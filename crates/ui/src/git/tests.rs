@@ -739,14 +739,8 @@ fn merge_fast_forwards_makes_commits_and_stops_on_conflicts() {
 #[test]
 fn repo_names_come_from_the_address() {
     for (url, want) in [
-        (
-            "https://github.com/NotExenis/Claude-IDE.git",
-            Some("Claude-IDE"),
-        ),
-        (
-            "https://github.com/NotExenis/Claude-IDE",
-            Some("Claude-IDE"),
-        ),
+        ("https://github.com/NotExenis/Sennit.git", Some("Sennit")),
+        ("https://github.com/NotExenis/Sennit", Some("Sennit")),
         ("https://github.com/a/b.git/", Some("b")),
         ("git@github.com:a/b.git", Some("b")),
         ("ssh://git@host:22/srv/repo.git", Some("repo")),

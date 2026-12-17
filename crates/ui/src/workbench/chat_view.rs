@@ -9,6 +9,7 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::Size;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use store::Role;
 
@@ -80,7 +81,13 @@ impl Workbench {
 
         // ---- account picker ----
         let selected = self.selected;
-        let mut picker = div().flex().flex_wrap().items_center().gap_1p5();
+        let mut picker = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .gap_y_1();
         let ready: Vec<(i64, String)> = self
             .accounts
             .iter()
@@ -92,7 +99,7 @@ impl Workbench {
             let current = ready
                 .iter()
                 .find(|(id, _)| Some(*id) == self.selected)
-                .map_or_else(|| "Choose an account".to_string(), |(_, n)| n.clone());
+                .map_or_else(|| "Choose an account".to_string(), |(_, n)| short_name(n));
             let me = cx.entity().downgrade();
             picker = picker.child(
                 Button::new("account-picker")
@@ -135,16 +142,32 @@ impl Workbench {
         }
         if !any_ready {
             picker = picker.child(
+                // A whole line of its own, so the text wraps instead of running under
+                // the send button in a narrow panel.
                 div()
+                    .w_full()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child("No signed-in account. Open Accounts to add one."),
             );
         }
-        let usage_label = self
+        // Usage sits in the same wrapping row, one piece per limit window, so a narrow
+        // panel moves it to the next line instead of squeezing it into the buttons.
+        if let Some(label) = self
             .selected
             .and_then(|id| self.status_label(id, now))
-            .map(|e| e.label());
+            .map(|e| e.label())
+        {
+            for part in label.split(" · ") {
+                picker = picker.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(part.to_string()),
+                );
+            }
+        }
 
         // ---- composer ----
         let busy = self.run.is_some();
@@ -220,6 +243,7 @@ impl Workbench {
                     .gap_2()
                     .child(
                         icon_button("attach-file", IconName::Paperclip, "Attach the open file")
+                            .flex_none()
                             .disabled(active_file.is_none())
                             .on_click(cx.listener(move |this, _, _w, cx| {
                                 if let Some(p) = &active_file {
@@ -228,15 +252,7 @@ impl Workbench {
                             })),
                     )
                     .child(div().flex_1().min_w_0().child(picker))
-                    .children(usage_label.map(|l| {
-                        div()
-                            .flex_none()
-                            .pb_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(l)
-                    }))
-                    .child(action),
+                    .child(div().flex_none().child(action)),
             );
 
         let mut foot = div().flex().flex_col().gap_2().px_4().pb_3();
@@ -257,11 +273,8 @@ impl Workbench {
         }
         foot = foot.child(composer);
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .border_l_1()
+        let dock = self.panel_layout().chat;
+        super::docking::edge_border(div().size_full().flex().flex_col(), dock)
             .border_color(theme.border)
             .child(header)
             .child(center)
@@ -302,12 +315,14 @@ impl Workbench {
         let can_remember = p
             .denials
             .iter()
-            .any(|d| !d.is_removal() && d.lasting_rule().is_some());
+            .any(|d| !d.is_removal() && !d.lasting_rules().is_empty());
+        // The agent already got there another way: answers only count for next time.
+        let done = p.worked_around;
         let mut buttons = div().flex().flex_wrap().gap_1p5().child(
             Button::new("appr-once")
-                .primary()
+                .when(!done, |b| b.primary())
                 .xsmall()
-                .label("Allow once")
+                .label(if done { "Allow and redo" } else { "Allow once" })
                 .on_click(
                     cx.listener(|this, _, w, cx| this.answer_approval(Approval::Once, w, cx)),
                 ),
@@ -316,42 +331,62 @@ impl Workbench {
             buttons = buttons.child(
                 Button::new("appr-always")
                     .xsmall()
-                    .label("Always allow this")
+                    .label(if done {
+                        "Allow from now on"
+                    } else {
+                        "Always allow this"
+                    })
                     .on_click(
                         cx.listener(|this, _, w, cx| this.answer_approval(Approval::Always, w, cx)),
                     ),
             );
         }
-        buttons = buttons
-            .child(
+        let only_removals = p.denials.iter().all(|d| d.is_removal());
+        let first = self.settings.first_command_pending(p.account.id);
+        if !only_removals {
+            buttons = buttons.child(
                 Button::new("appr-all")
                     .xsmall()
-                    .label("Allow everything")
+                    .label(if first {
+                        "Allow commands for this account"
+                    } else {
+                        "Allow everything"
+                    })
                     .tooltip("Run any command without asking. Deleting is still asked every time.")
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.answer_approval(Approval::Everything, w, cx)
                     })),
-            )
-            .child(
-                Button::new("appr-deny")
-                    .danger()
-                    .xsmall()
-                    .label("Deny")
-                    .on_click(
-                        cx.listener(|this, _, w, cx| this.answer_approval(Approval::Deny, w, cx)),
-                    ),
             );
-        let color = if any_removal {
+        }
+        buttons = buttons.child(
+            Button::new("appr-deny")
+                .when(!done, |b| b.danger())
+                .xsmall()
+                .label(if done { "Dismiss" } else { "Deny" })
+                .on_click(
+                    cx.listener(|this, _, w, cx| this.answer_approval(Approval::Deny, w, cx)),
+                ),
+        );
+        let color = if done {
+            theme.info
+        } else if any_removal {
             theme.danger
         } else {
             theme.warning
         };
         Some(
             banner(
-                if any_removal {
-                    "Claude wants to delete something. Allow it?"
+                if done {
+                    "Claude was refused this and did it another way:".to_string()
+                } else if any_removal {
+                    "Claude wants to delete something. Allow it?".to_string()
+                } else if first {
+                    format!(
+                        "First command from “{}” on this PC. Allow it?",
+                        p.account.name
+                    )
                 } else {
-                    "Claude needs your OK to run:"
+                    "Claude needs your OK to run:".to_string()
                 },
                 color,
             )
@@ -382,7 +417,7 @@ impl Workbench {
             let id = r.account.id;
             bar = bar.child(chip(
                 ("retry", id as usize),
-                r.account.name.clone(),
+                short_name(&r.account.name),
                 false,
                 &theme,
                 cx.listener(move |this, _, window, cx| this.retry_on(id, window, cx)),
@@ -426,7 +461,8 @@ impl Workbench {
         } else {
             theme.warning
         };
-        let mut bar = banner(msg, color).flex().flex_wrap().items_center().gap_2();
+        // Message on its own line, button below: nothing has to fit side by side.
+        let mut bar = banner(msg, color).flex().flex_col().items_start().gap_2();
         let best = self
             .accounts
             .iter()
@@ -447,7 +483,7 @@ impl Workbench {
                 Button::new("switch-hint")
                     .small()
                     .outline()
-                    .label(format!("Switch to “{}”", r.account.name))
+                    .label(format!("Switch to “{}”", short_name(&r.account.name)))
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         this.selected = Some(id);
                         cx.notify();
@@ -751,5 +787,30 @@ impl Workbench {
             ));
         }
         Some(row.into_any_element())
+    }
+}
+
+/// An account name short enough for a button or chip (long names end in "…").
+fn short_name(name: &str) -> String {
+    const MAX: usize = 22;
+    if name.chars().count() <= MAX {
+        name.to_string()
+    } else {
+        let cut: String = name.chars().take(MAX - 1).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    use super::short_name;
+
+    #[core::prelude::v1::test]
+    fn long_account_names_are_shortened() {
+        assert_eq!(short_name("Work"), "Work");
+        let long = "My very long personal subscription name";
+        let s = short_name(long);
+        assert!(s.ends_with('…') && s.chars().count() <= 22, "{s}");
+        assert_eq!(short_name("ééééééééééééééééééééééééé").chars().count(), 22);
     }
 }

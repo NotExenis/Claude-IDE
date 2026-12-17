@@ -97,11 +97,17 @@ impl Workbench {
             let _ = self.db.set_setting("last_remote", "");
         }
         let _ = self.db.set_setting("workspace", &dir.to_string_lossy());
+        crate::recent::push(&mut self.recent, &dir.to_string_lossy());
+        let _ = self.db.set_setting(
+            crate::recent::SETTING,
+            &crate::recent::to_setting(&self.recent),
+        );
         self.tree.clear();
         self.expanded.clear();
         self.expanded.insert(dir.clone());
         self.workspace = Some(dir.clone());
         self.sidebar = SidebarMode::Files;
+        self.sidebar_closed = false;
         self.load_dir(dir, window, cx);
         self.git = None;
         self.poll_git(window, cx);
@@ -1105,6 +1111,8 @@ impl Workbench {
     pub(crate) fn show_sidebar(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.sidebar = mode;
         self.screen = Screen::Workbench;
+        self.sidebar_wanted = true;
+        self.sidebar_closed = false;
         cx.notify();
     }
 

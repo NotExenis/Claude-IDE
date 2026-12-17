@@ -26,8 +26,8 @@ Working notes on where the project is going. Not a promise.
 
 ## Product
 
-- Terminal splits; language servers (LSP) for diagnostics and navigation; lighter markdown
-  rendering for very long chats.
+- Language servers (LSP) for diagnostics and navigation; lighter markdown rendering for very
+  long chats; terminal splits beyond two side by side.
 - Extension API v2: per-extension settings, keybindings, hover and definition providers, language
   servers, snippet tab stops, state between calls, a gallery with signatures.
 - Remote: trash instead of permanent delete, agent shell commands on the server.
@@ -35,5 +35,5 @@ Working notes on where the project is going. Not a promise.
 ## Known limits
 
 - Cursor allows one login per machine (it keeps it in the system keyring), so one Cursor account.
-- Headless agents cannot ask for permission mid-run. The app asks after the turn (allow once / always / everything) and resumes the session; deleting is always asked. Cursor has no such flow.
+- Headless agents cannot ask for permission mid-run. By default Claude runs commands without asking; deleting is always asked (optionally also each account's first command on a PC). The agent is told to try another way when refused, and the app asks after the turn only when it still needs permission, then resumes the session. Cursor has no such flow.
 - Release binaries are large (~58 MB) mostly because of tree-sitter grammars and the GPU stack.

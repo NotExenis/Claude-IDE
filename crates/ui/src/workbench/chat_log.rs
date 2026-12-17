@@ -158,7 +158,13 @@ fn message_row(
                     .selectable(true)
                     .into_any_element()
             } else {
-                div().child(content.clone()).into_any_element()
+                // Selectable like replies, but shown exactly as typed (no markdown).
+                TextView::markdown(
+                    ElementId::from(("msg", m.id as usize)),
+                    literal_markdown(&content),
+                )
+                .selectable(true)
+                .into_any_element()
             };
             bubble(
                 m.id as usize,
@@ -234,11 +240,29 @@ fn bubble(
     theme: &Theme,
     cx: &mut Context<ChatLog>,
 ) -> AnyElement {
+    let group = SharedString::from(format!("msg-{id}"));
+    let copy_button = |text: String, tip: &'static str| {
+        div()
+            .flex_none()
+            .invisible()
+            .group_hover(group.clone(), |s| s.visible())
+            .child(
+                icon_button(("copy", id), IconName::Copy, tip)
+                    .xsmall()
+                    .on_click(cx.listener(move |_, _, _w, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    })),
+            )
+    };
     if !assistant {
         return div()
+            .group(group.clone())
             .w_full()
             .flex()
             .justify_end()
+            .items_start()
+            .gap_1()
+            .children(copy.map(|text| copy_button(text, "Copy message")))
             .child(
                 div()
                     .max_w(relative(0.88))
@@ -252,7 +276,6 @@ fn bubble(
             )
             .into_any_element();
     }
-    let group = SharedString::from(format!("msg-{id}"));
     let initial = who
         .chars()
         .next()
@@ -266,18 +289,7 @@ fn bubble(
             .child(who),
     );
     if let Some(text) = copy {
-        header = header.child(
-            div()
-                .invisible()
-                .group_hover(group.clone(), |s| s.visible())
-                .child(
-                    icon_button(("copy", id), IconName::Copy, "Copy reply")
-                        .xsmall()
-                        .on_click(cx.listener(move |_, _, _w, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        })),
-                ),
-        );
+        header = header.child(copy_button(text, "Copy reply"));
     }
     div()
         .group(group)
@@ -310,4 +322,49 @@ fn bubble(
                 .child(body),
         )
         .into_any_element()
+}
+
+/// Markdown that shows `text` exactly as typed: punctuation escaped, line breaks kept,
+/// leading spaces kept (so an indented line is not read as a code block).
+fn literal_markdown(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for (i, line) in lines.iter().enumerate() {
+        let body = line.trim_start_matches([' ', '\t']);
+        for c in line[..line.len() - body.len()].chars() {
+            let n = if c == '\t' { 4 } else { 1 };
+            out.extend(std::iter::repeat_n('\u{a0}', n));
+        }
+        for c in body.chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        if let Some(next) = lines.get(i + 1) {
+            // A backslash before the newline is a hard line break, except around blank
+            // lines, which already separate paragraphs.
+            if !line.trim().is_empty() && !next.trim().is_empty() {
+                out.push('\\');
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_markdown;
+
+    #[core::prelude::v1::test]
+    fn user_text_is_shown_as_typed() {
+        assert_eq!(literal_markdown("hi there"), "hi there");
+        assert_eq!(literal_markdown("*not bold* # x"), "\\*not bold\\* \\# x");
+        assert_eq!(literal_markdown("a\nb"), "a\\\nb");
+        assert_eq!(literal_markdown("a\n\nb"), "a\n\nb");
+        assert_eq!(literal_markdown("    code"), "\u{a0}\u{a0}\u{a0}\u{a0}code");
+        assert_eq!(literal_markdown("1. x"), "1\\. x");
+        assert_eq!(literal_markdown("é ü"), "é ü");
+    }
 }

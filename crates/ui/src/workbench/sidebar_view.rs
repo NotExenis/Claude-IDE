@@ -14,20 +14,6 @@ use gpui_kit::*;
 use std::path::Path;
 
 const RAIL_WIDTH: f32 = 52.;
-const SIDEBAR_MIN: f32 = 180.;
-const SIDEBAR_MAX: f32 = 640.;
-
-/// Dragged by the side bar's edge to resize it.
-struct ResizeSidebar;
-
-/// The drag shows nothing: the bar itself follows the pointer.
-struct NoGhost;
-
-impl Render for NoGhost {
-    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
 const ROW_HEIGHT: f32 = 26.;
 
 /// One visible row of the file tree.
@@ -44,7 +30,8 @@ impl Workbench {
     pub(crate) fn view_rail(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let on_bench = self.screen == Screen::Workbench;
-        let mode = |this: &Self, m: SidebarMode| on_bench && this.sidebar == m;
+        let shown = self.sidebar_shown();
+        let mode = |this: &Self, m: SidebarMode| on_bench && shown && this.sidebar == m;
         let files = mode(self, SidebarMode::Files);
         let search = mode(self, SidebarMode::Search);
         let chats = mode(self, SidebarMode::Chats);
@@ -73,7 +60,7 @@ impl Workbench {
                 "Explorer",
                 files,
                 &theme,
-                cx.listener(|this, _, _w, cx| this.show_sidebar(SidebarMode::Files, cx)),
+                cx.listener(|this, _, _w, cx| this.rail_sidebar(SidebarMode::Files, cx)),
             ))
             .child(rail_button(
                 "rail-search",
@@ -81,7 +68,7 @@ impl Workbench {
                 "Search",
                 search,
                 &theme,
-                cx.listener(|this, _, _w, cx| this.show_sidebar(SidebarMode::Search, cx)),
+                cx.listener(|this, _, _w, cx| this.rail_sidebar(SidebarMode::Search, cx)),
             ))
             .child(rail_button(
                 "rail-git",
@@ -89,7 +76,14 @@ impl Workbench {
                 "Source Control",
                 git,
                 &theme,
-                cx.listener(|this, _, window, cx| this.show_source_control(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    if this.rail_hides(SidebarMode::Git) {
+                        this.sidebar_closed = true;
+                        cx.notify();
+                    } else {
+                        this.show_source_control(window, cx);
+                    }
+                }),
             ))
             .child(rail_button(
                 "rail-chats",
@@ -97,7 +91,7 @@ impl Workbench {
                 "Chats",
                 chats,
                 &theme,
-                cx.listener(|this, _, _w, cx| this.show_sidebar(SidebarMode::Chats, cx)),
+                cx.listener(|this, _, _w, cx| this.rail_sidebar(SidebarMode::Chats, cx)),
             ))
             .child(div().flex_1())
             .child(rail_button(
@@ -177,16 +171,17 @@ impl Workbench {
             ))
     }
 
-    pub(crate) fn sidebar_on_right(&self) -> bool {
-        self.settings.text("sidebar_side") == "right"
+    /// Clicking the rail icon of the side bar view already showing hides the side bar.
+    fn rail_hides(&self, mode: SidebarMode) -> bool {
+        self.screen == Screen::Workbench && self.sidebar_shown() && self.sidebar == mode
     }
 
-    /// Saves the width reached by dragging the side bar's edge.
-    fn commit_sidebar_width(&mut self, cx: &mut Context<Self>) {
-        if let Some(w) = self.sidebar_drag_width.take() {
-            self.settings
-                .set(&self.db, "sidebar_width", &(w.round() as i64).to_string());
+    fn rail_sidebar(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if self.rail_hides(mode) {
+            self.sidebar_closed = true;
             cx.notify();
+        } else {
+            self.show_sidebar(mode, cx);
         }
     }
 
@@ -202,52 +197,13 @@ impl Workbench {
             SidebarMode::Search => self.sidebar_search(window, cx).into_any_element(),
             SidebarMode::Git => self.sidebar_git(cx).into_any_element(),
         };
-        let right = self.sidebar_on_right();
-        let width = self
-            .sidebar_drag_width
-            .unwrap_or(self.settings.int("sidebar_width") as f32);
-        let handle = div()
-            .id("sidebar-resize")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(px(6.))
-            .when(right, |d| d.left(px(-3.)))
-            .when(!right, |d| d.right(px(-3.)))
-            .cursor_col_resize()
-            .hover(|d| d.bg(theme.primary.opacity(0.35)))
-            .on_drag(ResizeSidebar, |_, _, _, cx| cx.new(|_| NoGhost))
-            .on_drag_move(
-                cx.listener(move |this, e: &DragMoveEvent<ResizeSidebar>, window, cx| {
-                    let x = f32::from(e.event.position.x);
-                    let total = f32::from(window.viewport_size().width);
-                    let w = if right { total - x } else { x - RAIL_WIDTH };
-                    this.sidebar_drag_width = Some(w.clamp(SIDEBAR_MIN, SIDEBAR_MAX));
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.commit_sidebar_width(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.commit_sidebar_width(cx)),
-            );
-        div()
-            .relative()
-            .w(px(width))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
+        // Its size comes from the dock it sits in (see `docking.rs`).
+        let dock = self.panel_layout().sidebar;
+        super::docking::edge_border(div().size_full().flex().flex_col(), dock)
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
-            .when(!right, |d| d.border_r_1())
-            .when(right, |d| d.border_l_1())
             .border_color(theme.sidebar_border)
             .child(div().flex_1().min_h_0().child(body))
-            .child(handle)
     }
 
     /// Heading row of a sidebar section with room for icon actions on the right.
@@ -448,7 +404,26 @@ impl Workbench {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.scm_open_clone(window, cx)),
                             ),
-                    ),
+                    )
+                    .when(!self.recent.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .pt_4()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted_foreground)
+                                        .child("RECENT"),
+                                )
+                                .child(self.view_recent_list("side", 8, cx)),
+                        )
+                    }),
                 )
                 .into_any_element();
         };
@@ -918,18 +893,15 @@ impl Workbench {
             .child(
                 icon_button(
                     "toggle-chat",
-                    if self.show_chat {
+                    if self.chat_visible() {
                         IconName::PanelRightClose
                     } else {
                         IconName::PanelRightOpen
                     },
                     "Toggle chat panel",
                 )
-                .selected(self.show_chat)
-                .on_click(cx.listener(|this, _, _w, cx| {
-                    this.show_chat = !this.show_chat;
-                    cx.notify();
-                })),
+                .selected(self.chat_visible())
+                .on_click(cx.listener(|this, _, _w, cx| this.toggle_chat_pane(cx))),
             );
         // The close button must honor the unsaved-changes guard (the default would
         // remove the window straight away).

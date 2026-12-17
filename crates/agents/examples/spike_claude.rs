@@ -13,7 +13,7 @@ async fn turn(dir: &str, prompt: &str, resume: Option<String>) -> Option<String>
             allow_edits: false,
             model: None,
             allowed_tools: Vec::new(),
-            allow_removals: false,
+            approved_removals: Vec::new(),
             allow_shell: false,
             instructions: String::new(),
             mcp_config: None,

@@ -131,6 +131,26 @@ pub const DEFS: &[Def] = &[
     b("restore_workspace", "General", "Reopen the last folder at startup", "Local folders and, when the server lets you in without a prompt, remote ones.", true),
     n("ui_font_size", "General", "Interface font size", "Text size of the whole interface (not the editor or terminal).", 14, 11, 20, 1, "px"),
     b("check_updates", "General", "Check for updates at startup", "Asks GitHub once, anonymously, whether a newer release exists and tells you. It never downloads or installs anything. Off by default; you can also check by hand under About.", false),
+    Def {
+        key: "chat_dock",
+        category: "General",
+        title: "Chat panel position",
+        desc: "Left or right of the editor, or below it. You can also drag the bar on top of it, or drop another panel on it to swap places.",
+        kind: Kind::Choice {
+            default: "right",
+            options: &[("left", "Left"), ("right", "Right"), ("bottom", "Bottom")],
+        },
+    },
+    Def {
+        key: "terminal_dock",
+        category: "General",
+        title: "Terminal position",
+        desc: "Below the editor, or left or right of it. You can also drag the bar on top of it, or drop another panel on it to swap places.",
+        kind: Kind::Choice {
+            default: "bottom",
+            options: &[("left", "Left"), ("right", "Right"), ("bottom", "Bottom")],
+        },
+    },
     b("show_status_bar", "General", "Show the status bar", "The thin bar at the bottom with account health and file info.", true),
     b("confirm_delete", "General", "Ask before moving files to the trash", "Local files only. Deleting on a server always asks.", true),
     // ---- Editor ----
@@ -185,13 +205,13 @@ pub const DEFS: &[Def] = &[
         key: "sidebar_side",
         category: "Explorer",
         title: "Side bar position",
-        desc: "Which side of the window the file tree and chat list sit on.",
+        desc: "Left or right of the editor, or below it. You can also drag the bar on top of it, or drop another panel on it to swap places.",
         kind: Kind::Choice {
             default: "left",
-            options: &[("left", "Left"), ("right", "Right")],
+            options: &[("left", "Left"), ("right", "Right"), ("bottom", "Bottom")],
         },
     },
-    n("sidebar_width", "Explorer", "Side bar width", "Width of the file tree. You can also drag its edge.", 256, 180, 640, 8, "px"),
+    n("sidebar_width", "Explorer", "Side bar width", "Starting width of the side bar when it has a side to itself. Drag the edge next to it to resize.", 256, 180, 640, 8, "px"),
     // ---- Search ----
     n("search_max_results", "Search", "Most results", "Project search stops after this many matches.", 300, 50, 5000, 50, "matches"),
     n("search_max_file_kb", "Search", "Largest file searched", "Bigger files are skipped by project search.", 1024, 64, 8192, 64, "KB"),
@@ -234,7 +254,8 @@ pub const DEFS: &[Def] = &[
     n("chat_font_size", "Chat and agent", "Chat font size", "Text size of the conversation.", 14, 11, 22, 1, "px"),
     b("show_tool_calls", "Chat and agent", "Show tool calls", "List the files the agent read and the commands it ran in the conversation.", true),
     b("allow_edits", "Chat and agent", "Agent may edit files", "Lets the agent create and change files in the open folder. Same as the toggle in the title bar.", true),
-    b("agent_allow_all", "Chat and agent", "Allow all commands", "Claude runs any command, and uses the web, without asking. Deleting files and folders is still always asked about, every time.", false),
+    b("agent_allow_all", "Chat and agent", "Run commands without asking", "Claude runs any command, and uses the web, without asking. Deleting files and folders is still always asked about, every time. Off: each new kind of command is asked about.", true),
+    b("agent_ask_first_command", "Chat and agent", "Ask before an account's first command", "The first time each account wants to run a command on this PC, ask once. After you allow it, that account runs commands without asking (deleting is still asked).", false),
     b("cursor_shell", "Chat and agent", "Cursor may run shell commands", "Passes --force to Cursor, which then runs any command it chooses without asking. Off by default.", false),
     Def {
         key: "agent_instructions",
@@ -305,6 +326,8 @@ pub struct Settings {
     values: HashMap<String, String>,
     /// Tool patterns Claude may use without asking (`--allowedTools`); edited as a list.
     pub allowed_tools: Vec<String>,
+    /// Accounts the user let run commands (see `agent_ask_first_command`).
+    commands_ok: Vec<i64>,
 }
 
 impl Settings {
@@ -326,7 +349,39 @@ impl Settings {
                     .collect()
             })
             .unwrap_or_default();
+        s.commands_ok = db
+            .get_setting("agent_commands_ok")
+            .ok()
+            .flatten()
+            .map(|t| {
+                t.split(',')
+                    .filter_map(|id| id.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         s
+    }
+
+    /// Whether this account may run commands (other than removals) without asking.
+    pub fn commands_free(&self, account_id: i64) -> bool {
+        self.bool("agent_allow_all")
+            && (!self.bool("agent_ask_first_command") || self.commands_ok.contains(&account_id))
+    }
+
+    /// Whether the next question for this account is its first-command question.
+    pub fn first_command_pending(&self, account_id: i64) -> bool {
+        self.bool("agent_allow_all")
+            && self.bool("agent_ask_first_command")
+            && !self.commands_ok.contains(&account_id)
+    }
+
+    /// Remembers that this account may run commands on this PC.
+    pub fn allow_commands_for(&mut self, db: &Db, account_id: i64) {
+        if !self.commands_ok.contains(&account_id) {
+            self.commands_ok.push(account_id);
+            let ids: Vec<String> = self.commands_ok.iter().map(i64::to_string).collect();
+            let _ = db.set_setting("agent_commands_ok", &ids.join(","));
+        }
     }
 
     /// The stored value, or the default.
@@ -525,6 +580,23 @@ mod tests {
         let s = Settings::load(&db);
         assert!(!s.bool("restore_workspace") && !s.bool("allow_edits"));
         assert_eq!(s.allowed_tools, ["Bash(make:*)", "WebFetch"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn commands_run_freely_by_default_and_first_command_is_per_account() {
+        let db = Db::open_in_memory().unwrap();
+        let mut s = Settings::load(&db);
+        assert!(s.commands_free(1) && !s.first_command_pending(1));
+        s.set(&db, "agent_ask_first_command", "on");
+        assert!(!s.commands_free(1) && s.first_command_pending(1));
+        s.allow_commands_for(&db, 1);
+        assert!(s.commands_free(1) && !s.first_command_pending(1));
+        assert!(!s.commands_free(2) && s.first_command_pending(2));
+        let s = Settings::load(&db);
+        assert!(s.commands_free(1) && !s.commands_free(2));
+        let mut s = s;
+        s.set(&db, "agent_allow_all", "off");
+        assert!(!s.commands_free(1) && !s.first_command_pending(2));
     }
 
     #[core::prelude::v1::test]

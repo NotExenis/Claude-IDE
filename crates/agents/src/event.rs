@@ -130,9 +130,9 @@ pub struct RunRequest {
     /// Tool patterns the agent may use without asking (Claude `--allowedTools`). Rules that
     /// would allow removals are dropped.
     pub allowed_tools: Vec<String>,
-    /// The user approved a removal for this turn: do not deny removal commands up front.
-    /// Only set together with an `allowed_tools` that holds no blanket shell permission.
-    pub allow_removals: bool,
+    /// Removal commands the user approved for this turn. Removals of that kind (e.g. `rm`)
+    /// are not denied up front in this turn; every other kind still is.
+    pub approved_removals: Vec<String>,
     /// Let the agent run shell commands (Cursor `--force`; only with `allow_edits`).
     pub allow_shell: bool,
     /// Standing instructions for the agent (empty = none). Claude gets them as an extra

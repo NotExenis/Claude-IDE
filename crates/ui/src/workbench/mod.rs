@@ -2,7 +2,6 @@
 use crate::usage;
 use crate::workspace::Entry;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::*;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +14,7 @@ mod chat;
 mod chat_log;
 mod chat_view;
 mod context_menu;
+mod docking;
 mod editor_view;
 mod ext_page;
 mod files;
@@ -35,9 +35,11 @@ mod search_preview;
 mod settings_view;
 mod sidebar_view;
 mod skills;
+mod tab_drag;
 mod terminal_view;
 mod toast;
 mod watch;
+mod welcome;
 
 /// Wraps a scroll box that sits inside a scrolling page so the mouse wheel over it scrolls
 /// only the box. gpui hands a wheel event to every scroll container under the mouse; the
@@ -222,13 +224,17 @@ pub struct PendingApproval {
     pub chat_id: i64,
     pub account: Account,
     pub denials: Vec<agents::Denial>,
+    /// The agent carried on with other tools after every refusal, so it probably found
+    /// another way: saving a rule then does not re-run the turn.
+    pub worked_around: bool,
 }
 
 /// Permission the user gave for the next turn only.
 #[derive(Default)]
 pub struct Grants {
     pub rules: Vec<String>,
-    pub removals: bool,
+    /// Removal commands the user approved for the next turn.
+    pub removals: Vec<String>,
 }
 
 pub struct ActiveRun {
@@ -339,7 +345,6 @@ pub struct Workbench {
     /// When each pop-up message first showed (for the auto-dismiss).
     pub(crate) toast_since: Vec<(toast::ToastKind, String, std::time::Instant)>,
     /// Side bar width while its edge is being dragged (saved on release).
-    pub(crate) sidebar_drag_width: Option<f32>,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
     /// A dirty tab whose close was requested once; a second request discards it.
@@ -386,8 +391,10 @@ pub struct Workbench {
     pub(crate) update_status: crate::update::UpdateStatus,
     /// When each account's usage was last read from the account itself (unix seconds).
     pub(crate) usage_asked: HashMap<i64, i64>,
-    /// The reset times the account printed, as text, per account: (session, week).
-    pub(crate) usage_resets: HashMap<i64, (Option<String>, Option<String>)>,
+    /// Accounts whose usage is being read right now.
+    pub(crate) usage_fetching: std::collections::HashSet<i64>,
+    /// The minute (unix seconds / 60) usage countdowns were last drawn for.
+    pub(crate) usage_minute: i64,
     pub(crate) settings_inputs: HashMap<&'static str, settings_view::SettingInput>,
     pub(crate) settings_notice: String,
     pub(crate) mcp: mcp_view::McpState,
@@ -395,6 +402,8 @@ pub struct Workbench {
     pub(crate) clear_chats_armed: bool,
     // keyboard shortcuts
     pub(crate) keymap: crate::keymap::Keymap,
+    /// Recently opened local folders, newest first (welcome screen).
+    pub(crate) recent: Vec<String>,
     /// The command whose new shortcut is being recorded (the next key press is taken).
     pub(crate) recording: Option<&'static str>,
     pub(crate) keys_notice: String,
@@ -468,12 +477,46 @@ pub struct Workbench {
     pub(crate) terminal: Option<terminal_view::TerminalPane>,
     /// Terminal tabs other than the active one (they keep running).
     pub(crate) term_tabs: Vec<terminal_view::TerminalPane>,
+    /// A tab shown beside the active one (terminal split), by id.
+    pub(crate) term_split: Option<u64>,
+    /// The split tab is shown left of the active one (else right).
+    pub(crate) term_split_left: bool,
+    /// While a terminal tab is dragged over the terminal: the half it would split into
+    /// (`true` = left), and the area's bounds.
+    pub(crate) term_split_hint: Option<bool>,
+    pub(crate) term_area: Bounds<Pixels>,
     pub(crate) next_term_id: u64,
     pub(crate) term_search: Option<terminal_view::TermSearch>,
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) rf_selected: Option<String>,
     pub(crate) show_terminal: bool,
     pub(crate) term_layout: Entity<gpui_kit::component::resizable::ResizableState>,
+    // movable panels
+    /// The welcome screen hides the chat until the user opens it there.
+    pub(crate) welcome_chat: bool,
+    /// The panel being dragged to a new place (drop zones are shown).
+    pub(crate) panel_drag: Option<crate::layout::Panel>,
+    /// Split sizes inside the left, right and bottom docks.
+    pub(crate) dock_states: [Entity<gpui_kit::component::resizable::ResizableState>; 3],
+    /// Which panels the size states were made for; a change starts them fresh.
+    pub(crate) layout_sig: String,
+    /// Panel order (`layout::ORDER_SETTING`), kept here so rendering never reads the DB.
+    pub(crate) panel_order: String,
+    /// The side bar was opened by the user (it is shown without a folder too).
+    pub(crate) sidebar_wanted: bool,
+    /// The side bar was closed with its bar's close button.
+    pub(crate) sidebar_closed: bool,
+    /// Panels on screen and their areas (window pixels), for the drop hit test.
+    pub(crate) shown_panels: Vec<crate::layout::Panel>,
+    pub(crate) panel_rects: Vec<(crate::layout::Panel, Bounds<Pixels>)>,
+    /// The docking area, and where the dragged panel would land if dropped now.
+    pub(crate) dock_area: Bounds<Pixels>,
+    pub(crate) drop_target: Option<crate::layout::DropTarget>,
+    /// Tabs being dragged to a new place (shown faded), and the terminal tab order the
+    /// user chose by dragging.
+    pub(crate) dragging_tab: Option<usize>,
+    pub(crate) dragging_term: Option<u64>,
+    pub(crate) term_order: Vec<u64>,
 }
 
 impl Workbench {
@@ -682,6 +725,24 @@ impl Workbench {
             .map(PathBuf::from)
             .filter(|p| p.is_dir() && settings.bool("restore_workspace"));
 
+        let panel_order = db
+            .get_setting(crate::layout::ORDER_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut recent = crate::recent::parse(
+            &db.get_setting(crate::recent::SETTING)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
+        if recent.is_empty() {
+            // Installs from before the list existed: start it with the last folder.
+            if let Some(last) = db.get_setting("workspace").ok().flatten() {
+                crate::recent::push(&mut recent, &last);
+            }
+        }
+
         let library_dir = root.join("skills-library");
         let library = Self::load_skill_library(&library_dir);
         let skill_sources = Self::load_skill_sources(&library, &library_dir);
@@ -758,7 +819,6 @@ impl Workbench {
             tick_count: 0,
             palette_files: None,
             toast_since: Vec::new(),
-            sidebar_drag_width: None,
             tabs: Vec::new(),
             active: 0,
             pending_close: None,
@@ -799,12 +859,14 @@ impl Workbench {
             settings_tab: 0,
             update_status: Default::default(),
             usage_asked: HashMap::new(),
-            usage_resets: HashMap::new(),
+            usage_fetching: Default::default(),
+            usage_minute: 0,
             settings_inputs: HashMap::new(),
             settings_notice: String::new(),
             mcp,
             clear_chats_armed: false,
             keymap,
+            recent,
             recording: None,
             keys_notice: String::new(),
             keys_filter,
@@ -855,7 +917,29 @@ impl Workbench {
             term_search_input,
             rf_selected: None,
             show_terminal: false,
+            term_split: None,
+            term_split_left: true,
+            term_split_hint: None,
+            term_area: Bounds::default(),
             term_layout,
+            welcome_chat: false,
+            panel_drag: None,
+            dock_states: [
+                cx.new(|_| Default::default()),
+                cx.new(|_| Default::default()),
+                cx.new(|_| Default::default()),
+            ],
+            layout_sig: String::new(),
+            panel_order,
+            sidebar_wanted: false,
+            sidebar_closed: false,
+            shown_panels: Vec::new(),
+            panel_rects: Vec::new(),
+            dock_area: Bounds::default(),
+            drop_target: None,
+            dragging_tab: None,
+            dragging_term: None,
+            term_order: Vec::new(),
         };
         // Warn before closing the window with unsaved edits (a second close discards).
         let me = cx.entity().downgrade();
@@ -907,7 +991,7 @@ impl Workbench {
             .and_then(|v| v.parse::<i64>().ok())
         {
             this.select_chat(id, window, cx);
-            this.show_chat = true;
+            this.show_chat_pane();
         }
         // Developer aid: `CLAUDE_IDE_SIDEBAR=git` (or `clone`) starts with the Source Control panel open.
         #[cfg(debug_assertions)] // developer aid: compiled out of release builds
@@ -1029,13 +1113,17 @@ impl Workbench {
         #[cfg(debug_assertions)] // developer aid: compiled out of release builds
         if std::env::var_os("CLAUDE_IDE_TERMINAL").is_some() {
             this.toggle_terminal(window, cx);
+            // `CLAUDE_IDE_TERMINAL=split` also opens a second terminal beside it.
+            if std::env::var("CLAUDE_IDE_TERMINAL").as_deref() == Ok("split") {
+                this.toggle_terminal_split(window, cx);
+            }
             if let Ok(cmd) = std::env::var("CLAUDE_IDE_TERMINAL_RUN") {
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(1500))
                         .await;
                     this.update(cx, |this, _| {
-                        if let Some(p) = this.terminal.as_ref() {
+                        for p in this.terminal.iter().chain(this.term_tabs.iter()) {
                             p.write_line(&cmd);
                         }
                     })
@@ -1088,8 +1176,7 @@ impl Render for Workbench {
             });
         }
         let terminal_open = self.show_terminal && self.terminal.is_some();
-        let has_editor = self.workspace.is_some() || !self.tabs.is_empty() || terminal_open;
-        let show_chat = self.show_chat || !has_editor;
+        let chat_open = self.chat_visible();
         let theme = cx.theme().clone();
 
         let main: AnyElement = match self.screen {
@@ -1098,57 +1185,11 @@ impl Render for Workbench {
             Screen::Hosts => self.view_hosts(window, cx).into_any_element(),
             Screen::Settings => self.view_settings(window, cx).into_any_element(),
             Screen::Extensions => self.view_extensions(cx).into_any_element(),
-            Screen::Workbench => {
-                let mut panes = h_resizable("panes").with_state(&self.layout);
-                if has_editor {
-                    let editor = self.view_editor(window, cx);
-                    let center: AnyElement = if terminal_open {
-                        v_resizable("center")
-                            .with_state(&self.term_layout)
-                            .child(
-                                resizable_panel()
-                                    .size_range(px(120.)..px(4000.))
-                                    .child(editor),
-                            )
-                            .child(
-                                resizable_panel()
-                                    .size(px(280.))
-                                    .size_range(px(100.)..px(1400.))
-                                    .child(self.view_terminal(window, cx)),
-                            )
-                            .into_any_element()
-                    } else {
-                        editor.into_any_element()
-                    };
-                    panes = panes.child(
-                        resizable_panel()
-                            .size_range(px(320.)..px(4000.))
-                            .child(center),
-                    );
-                }
-                if show_chat {
-                    panes = panes.child(
-                        resizable_panel()
-                            .size(px(460.))
-                            .size_range(px(300.)..px(4000.))
-                            .child(self.view_chat(window, cx)),
-                    );
-                }
-                div().size_full().child(panes).into_any_element()
-            }
+            Screen::Workbench => self.view_docked(chat_open, terminal_open, window, cx),
         };
 
-        let sidebar_right = self.sidebar_on_right();
         let rail = self.view_rail(cx);
-        let _s = crate::perf::timer("view_sidebar", 3);
-        let sidebar = self.view_sidebar(window, cx);
-        drop(_s);
         let main_pane = div().flex_1().min_w_0().h_full().child(main);
-        let (first, second) = if sidebar_right {
-            (main_pane.into_any_element(), sidebar.into_any_element())
-        } else {
-            (sidebar.into_any_element(), main_pane.into_any_element())
-        };
         div()
             .id("workbench")
             .key_context("Workbench")
@@ -1164,10 +1205,7 @@ impl Render for Workbench {
             )
             .on_action(cx.listener(|this, _: &NewChatAction, _w, cx| this.new_chat(cx)))
             .on_action(cx.listener(|this, _: &ClearChats, _w, cx| this.ask_clear_chats(cx)))
-            .on_action(cx.listener(|this, _: &ToggleChatPane, _w, cx| {
-                this.show_chat = !this.show_chat;
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &ToggleChatPane, _w, cx| this.toggle_chat_pane(cx)))
             .on_action(cx.listener(|this, _: &ToggleEdits, _w, cx| this.toggle_edits(cx)))
             .on_action(cx.listener(|this, _: &ShowAccounts, _w, cx| {
                 this.screen = Screen::Accounts;
@@ -1245,15 +1283,7 @@ impl Render for Workbench {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.view_titlebar(window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(rail)
-                    .child(first)
-                    .child(second),
-            )
+            .child(div().flex_1().min_h_0().flex().child(rail).child(main_pane))
             .children(
                 self.settings
                     .bool("show_status_bar")

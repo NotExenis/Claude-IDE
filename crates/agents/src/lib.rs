@@ -13,4 +13,6 @@ pub mod transcript;
 pub use backend::{AgentBackend, Run};
 pub use event::{AgentEvent, FileChange, Hunk, RunRequest, Usage};
 pub use exe::{find_program, program, quiet, quiet_std};
-pub use permissions::{is_removal, is_removal_rule, removal_rules, Denial};
+pub use permissions::{
+    is_removal, is_removal_rule, removal_rules, removal_rules_except, Denial, DENIAL_GUIDANCE,
+};

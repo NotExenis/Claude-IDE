@@ -1,6 +1,6 @@
 use super::files::file_name;
 use super::Workbench;
-use crate::widgets::{empty_state, file_icon, icon_button};
+use crate::widgets::{file_icon, icon_button};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Editor;
 use gpui_kit::component::Size;
@@ -15,6 +15,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
+        self.settle_tab_drags(cx);
+        let me = cx.entity().downgrade();
+        let tint = theme.primary.opacity(0.18);
 
         let mut tabs = div()
             .id("tabs")
@@ -31,6 +34,8 @@ impl Workbench {
             let name = file_name(&t.path);
             let dirty = t.dirty;
             let preview = t.preview;
+            let lifted = self.dragging_tab == Some(i);
+            let me = me.clone();
             tabs = tabs.child(
                 div()
                     .id(("tab", i))
@@ -64,6 +69,34 @@ impl Workbench {
                         d.text_color(theme.muted_foreground)
                             .hover(|d| d.bg(theme.list_hover).text_color(theme.foreground))
                     })
+                    // Drag a tab onto another one to put it in that slot.
+                    .when(lifted, |d| d.opacity(0.45))
+                    .on_drag(
+                        super::tab_drag::DraggedTab {
+                            from: i,
+                            name: name.clone(),
+                        },
+                        move |d, _, _, cx| {
+                            me.update(cx, |this, cx| {
+                                this.dragging_tab = Some(d.from);
+                                cx.notify();
+                            })
+                            .ok();
+                            cx.new(|_| super::tab_drag::TabGhost(d.name.clone()))
+                        },
+                    )
+                    .drag_over::<super::tab_drag::DraggedTab>(move |s, d, _, _| {
+                        if d.from == i {
+                            s
+                        } else {
+                            s.bg(tint)
+                        }
+                    })
+                    .on_drop(
+                        cx.listener(move |this, d: &super::tab_drag::DraggedTab, _w, cx| {
+                            this.move_editor_tab(d.from, i, cx)
+                        }),
+                    )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                         if ev.click_count() >= 2 {
                             if let Some(t) = this.tabs.get_mut(i) {
@@ -124,6 +157,21 @@ impl Workbench {
             );
         }
 
+        // The empty space after the last tab: dropping there moves a tab to the end.
+        tabs = tabs.child(
+            div()
+                .id("tabs-end")
+                .flex_1()
+                .min_w(px(40.))
+                .h_full()
+                .drag_over::<super::tab_drag::DraggedTab>(move |s, _, _, _| s.bg(tint))
+                .on_drop(
+                    cx.listener(|this, d: &super::tab_drag::DraggedTab, _w, cx| {
+                        this.move_editor_tab(d.from, usize::MAX, cx)
+                    }),
+                ),
+        );
+
         let code_size = px(self.settings.int("editor_font_size") as f32);
         let body: AnyElement = match self.tabs.get(self.active) {
             Some(tab) => div()
@@ -138,13 +186,7 @@ impl Workbench {
                 )
                 .child(zoom_wheel_catcher(cx.entity().downgrade()))
                 .into_any_element(),
-            None => empty_state(
-                IconName::FileCode,
-                "No file open",
-                "Pick a file from the explorer to start editing, or press Ctrl+Shift+P for commands.",
-                &theme,
-            )
-            .into_any_element(),
+            None => self.view_welcome(cx).into_any_element(),
         };
 
         let mut col = div().size_full().flex().flex_col();

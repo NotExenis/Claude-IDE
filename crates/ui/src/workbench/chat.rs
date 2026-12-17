@@ -31,6 +31,7 @@ impl Workbench {
         self.messages.clear();
         self.chat_visible = CHAT_WINDOW;
         self.screen = Screen::Workbench;
+        self.show_chat_pane();
         self.notice.clear();
         cx.notify();
     }
@@ -39,6 +40,7 @@ impl Workbench {
         self.current = Some(id);
         self.chat_visible = CHAT_WINDOW;
         self.screen = Screen::Workbench;
+        self.show_chat_pane();
         self.notice.clear();
         self.reload_messages();
         // Default the picker to whichever account answered last.
@@ -178,7 +180,7 @@ impl Workbench {
         } else {
             self.attachments.push(shown);
         }
-        self.show_chat = true;
+        self.show_chat_pane();
         cx.notify();
     }
 
@@ -368,7 +370,9 @@ impl Workbench {
         let provider = account.provider;
         let grants = std::mem::take(&mut self.grants);
         let mut allowed_tools = self.settings.allowed_tools.clone();
-        if self.settings.bool("agent_allow_all") && !grants.removals {
+        // Approving a removal must not take the other commands' freedom away for that turn,
+        // or every command after it would be asked about again.
+        if self.settings.commands_free(account.id) {
             allowed_tools
                 .extend(["Bash", "PowerShell", "WebFetch", "WebSearch"].map(str::to_owned));
         }
@@ -381,7 +385,7 @@ impl Workbench {
             cwd: Some(cwd.clone()),
             allow_edits: self.allow_edits,
             allowed_tools,
-            allow_removals: grants.removals,
+            approved_removals: grants.removals,
             allow_shell: self.settings.bool("cursor_shell"),
             instructions: self.settings.text("agent_instructions"),
             mcp_config: (provider == Provider::Claude)
@@ -458,32 +462,42 @@ impl Workbench {
         let mut rules = Vec::new();
         for d in &p.denials {
             let lasting = match choice {
-                Approval::Always if !d.is_removal() => d.lasting_rule(),
-                _ => None,
+                Approval::Always if !d.is_removal() => d.lasting_rules(),
+                _ => Vec::new(),
             };
-            match lasting {
-                Some(rule) => {
-                    let _ = self.settings.add_tool(&rule);
-                }
-                None => rules.push(d.once_rule()),
+            if lasting.is_empty() {
+                rules.push(d.once_rule());
+            }
+            for rule in lasting {
+                let _ = self.settings.add_tool(&rule);
             }
         }
         if choice == Approval::Everything {
             self.settings.set(&self.db, "agent_allow_all", "on");
+            self.settings.allow_commands_for(&self.db, p.account.id);
         }
         self.settings.save_tools(&self.db);
         self.apply_settings(window, cx);
+        if p.worked_around && choice != Approval::Once {
+            // Already done another way: only remember the answer for next time.
+            cx.notify();
+            return;
+        }
         // Rules that only apply to this turn (removals, or commands too odd to save).
         self.grants = super::Grants {
-            removals: p.denials.iter().any(|d| d.is_removal()),
+            removals: p
+                .denials
+                .iter()
+                .filter(|d| d.is_removal())
+                .map(|d| d.detail.clone())
+                .collect(),
             rules,
         };
         let prior = self.messages.clone();
         self.notice.clear();
         self.start_turn(
             p.chat_id,
-            "You now have permission for what was just denied. Carry on with it and finish the task."
-                .into(),
+            resume_prompt(&p.denials),
             p.account,
             prior,
             window,
@@ -626,6 +640,7 @@ impl Workbench {
                             self.approval = Some(super::PendingApproval {
                                 chat_id,
                                 account: run.account.clone(),
+                                worked_around: worked_around(&run.tools, &run.denied),
                                 denials: run.denied.clone(),
                             });
                         }
@@ -821,6 +836,41 @@ pub(crate) fn with_attachments(text: &str, files: &[String]) -> String {
     )
 }
 
+/// Whether the agent went on to use other tools successfully after each refused call, which
+/// is what happens when it finds another way. Unknown ids count as not worked around.
+pub(crate) fn worked_around(tools: &[ToolCard], denials: &[agents::Denial]) -> bool {
+    !denials.is_empty()
+        && denials.iter().all(|d| {
+            tools
+                .iter()
+                .position(|t| !d.tool_use_id.is_empty() && t.id == d.tool_use_id)
+                .is_some_and(|i| tools[i + 1..].iter().any(|t| t.ok == Some(true)))
+        })
+}
+
+/// The message that resumes the session after the user allowed refused calls.
+pub(crate) fn resume_prompt(denials: &[agents::Denial]) -> String {
+    let what: Vec<String> = denials
+        .iter()
+        .take(5)
+        .map(|d| {
+            if d.detail.is_empty() {
+                format!("- {}", d.tool)
+            } else {
+                format!(
+                    "- {}: {}",
+                    d.tool,
+                    d.detail.chars().take(200).collect::<String>()
+                )
+            }
+        })
+        .collect();
+    format!(
+        "The user now allows what was refused:\n{}\nIf you already did this another way, do not do it again; just say so in one line. Otherwise carry on and finish the task.",
+        what.join("\n")
+    )
+}
+
 /// How the user answered a refused command.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Approval {
@@ -872,6 +922,45 @@ pub(crate) fn is_clear_command(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(id: &str, ok: Option<bool>) -> ToolCard {
+        ToolCard {
+            id: id.into(),
+            summary: String::new(),
+            ok,
+        }
+    }
+
+    fn denial(id: &str, detail: &str) -> agents::Denial {
+        agents::Denial {
+            tool: "Bash".into(),
+            detail: detail.into(),
+            tool_use_id: id.into(),
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn sees_when_the_agent_found_another_way() {
+        let edited = [card("a", Some(false)), card("b", Some(true))];
+        assert!(worked_around(&edited, &[denial("a", "sed -i x f")]));
+        let gave_up = [card("b", Some(true)), card("a", Some(false))];
+        assert!(!worked_around(&gave_up, &[denial("a", "sed -i x f")]));
+        let failed_after = [card("a", Some(false)), card("b", Some(false))];
+        assert!(!worked_around(&failed_after, &[denial("a", "x")]));
+        assert!(!worked_around(&edited, &[denial("", "x")]));
+        assert!(!worked_around(&edited, &[]));
+        assert!(!worked_around(
+            &edited,
+            &[denial("a", "x"), denial("missing", "y")]
+        ));
+    }
+
+    #[core::prelude::v1::test]
+    fn resume_prompt_names_what_was_allowed() {
+        let p = resume_prompt(&[denial("a", "npm test")]);
+        assert!(p.contains("- Bash: npm test"));
+        assert!(p.contains("another way"));
+    }
 
     #[core::prelude::v1::test]
     fn recognises_only_a_bare_clear() {

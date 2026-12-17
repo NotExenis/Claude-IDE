@@ -99,7 +99,8 @@ pub fn chip(
                 .hover(|d| d.bg(theme.list_hover).text_color(theme.foreground))
         })
         .on_click(on_click)
-        .child(label.into())
+        .max_w_full()
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 /// A small colored dot.
@@ -118,7 +119,8 @@ pub fn banner(text: impl Into<SharedString>, color: Hsla) -> Div {
         .bg(color.opacity(0.1))
         .text_sm()
         .text_color(color)
-        .child(text.into())
+        // Its own box with no minimum width, so the text wraps in narrow panels.
+        .child(div().min_w_0().child(text.into()))
 }
 
 /// Centered placeholder for an empty pane.

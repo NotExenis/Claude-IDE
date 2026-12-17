@@ -40,21 +40,25 @@ impl Workbench {
     }
 
     /// Reads every ready Claude account's real usage from the account itself (`/usage`, which costs
-    /// nothing) and replaces what was stored. Nothing is estimated.
+    /// nothing) and replaces what was stored, reset times included. Nothing is estimated.
     pub(crate) fn refresh_usage(
         &mut self,
         only: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now = crate::usage::now();
         let ids: Vec<(i64, PathBuf)> = self
             .accounts
             .iter()
             .filter(|r| r.status == Status::Ready && r.account.provider == Provider::Claude)
             .filter(|r| only.is_none_or(|id| r.account.id == id))
+            .filter(|r| !self.usage_fetching.contains(&r.account.id))
             .map(|r| (r.account.id, PathBuf::from(&r.account.dir)))
             .collect();
         for (id, dir) in ids {
+            self.usage_fetching.insert(id);
+            self.usage_asked.insert(id, now);
             cx.spawn_in(window, async move |this, cx| {
                 let res = bridge::run(async move {
                     agents::claude::fetch_usage(&dir)
@@ -64,33 +68,62 @@ impl Workbench {
                 .await
                 .and_then(|r| r);
                 this.update(cx, |this, cx| {
+                    this.usage_fetching.remove(&id);
                     let Ok(report) = res else { return };
-                    let now = crate::usage::now();
-                    let prev = this
-                        .accounts
-                        .iter()
-                        .find(|r| r.account.id == id)
-                        .and_then(|r| r.usage.clone());
+                    let five_hour = report.session_percent.map(|p| p / 100.0);
+                    let seven_day = report.week_percent.map(|p| p / 100.0);
+                    // `/usage` is the account's own current answer: a status left over from an
+                    // earlier turn ("allowed_warning", "rejected") no longer applies.
+                    let full = [five_hour, seven_day]
+                        .into_iter()
+                        .flatten()
+                        .any(|f| f >= 1.0);
                     let rec = store::UsageRecord {
                         account_id: id,
-                        five_hour: report.session_percent.map(|p| p / 100.0),
-                        seven_day: report.week_percent.map(|p| p / 100.0),
-                        five_hour_resets_at: None,
-                        seven_day_resets_at: None,
-                        status: prev.map(|p| p.status).unwrap_or_else(|| "allowed".into()),
+                        five_hour,
+                        seven_day,
+                        five_hour_resets_at: report.session_resets_at,
+                        seven_day_resets_at: report.week_resets_at,
+                        status: if full { "rejected" } else { "allowed" }.into(),
                     };
                     let _ = this.db.set_usage(&rec);
                     if let Some(r) = this.accounts.iter_mut().find(|r| r.account.id == id) {
                         r.usage = Some(rec);
                     }
-                    this.usage_asked.insert(id, now);
-                    this.usage_resets
-                        .insert(id, (report.session_resets, report.week_resets));
                     cx.notify();
                 })
                 .ok();
             })
             .detach();
+        }
+    }
+
+    /// Called from the periodic tick: asks again when a window of an account has reset since it
+    /// was last asked, and keeps the selected account at most a minute old. Also redraws once a
+    /// minute so the reset countdowns move.
+    pub(crate) fn poll_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = crate::usage::now();
+        let due: Vec<i64> = self
+            .accounts
+            .iter()
+            .filter(|r| r.status == Status::Ready && r.account.provider == Provider::Claude)
+            .filter(|r| {
+                let asked = self.usage_asked.get(&r.account.id).copied().unwrap_or(0);
+                let reset = r
+                    .usage
+                    .as_ref()
+                    .is_some_and(|u| crate::usage::reset_since(u, asked, now));
+                let selected_old = Some(r.account.id) == self.selected && now - asked >= 60;
+                reset || selected_old
+            })
+            .map(|r| r.account.id)
+            .collect();
+        for id in due {
+            self.refresh_usage(Some(id), window, cx);
+        }
+        if now / 60 != self.usage_minute {
+            self.usage_minute = now / 60;
+            cx.notify();
         }
     }
 

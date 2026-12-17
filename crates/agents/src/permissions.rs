@@ -7,12 +7,18 @@
 //! even "allow everything" still asks before a deletion.
 use serde_json::Value;
 
+/// Told to the agent with every turn, so a refusal makes it look for another way before it
+/// stops and waits for the user.
+pub const DENIAL_GUIDANCE: &str = "When a tool call or command is refused for lack of permission, do not stop at once: first try to reach the same goal another way with the tools you are allowed to use (for example edit a file with the edit tool instead of `sed -i` or a shell redirect, or read it with the read tool instead of `cat`). Only when there is no other way, stop and say in one sentence what you need to be allowed to do.";
+
 /// One tool call the CLI refused.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Denial {
     pub tool: String,
     /// The command, URL or path the call was about (empty if unknown).
     pub detail: String,
+    /// The refused call's id, matching `AgentEvent::ToolUse::id` (empty if unknown).
+    pub tool_use_id: String,
 }
 
 impl Denial {
@@ -48,6 +54,47 @@ impl Denial {
         let prefix = command_prefix(&self.detail)?;
         Some(format!("{}({prefix}:*)", self.tool))
     }
+
+    /// Rules that allow this kind of command from now on, one per part of a chained
+    /// command (`cd app && npm test` -> `Bash(cd:*)`, `Bash(npm test:*)`), as the CLI checks
+    /// each part on its own. Empty when any part is too broad or unclear (see `lasting_rule`).
+    pub fn lasting_rules(&self) -> Vec<String> {
+        if !self.is_shell() {
+            return self.lasting_rule().into_iter().collect();
+        }
+        if self.is_removal() {
+            return Vec::new();
+        }
+        let mut rules = Vec::new();
+        for part in split_chain(&self.detail) {
+            let Some(prefix) = command_prefix(&part) else {
+                return Vec::new();
+            };
+            let rule = format!("{}({prefix}:*)", self.tool);
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        rules
+    }
+}
+
+/// The parts of a command chained with `&&`, `||`, `;` or `|`, with a trailing `2>&1`
+/// dropped. Quoted text is not understood: a part that still holds an operator is later
+/// refused by `command_prefix`.
+fn split_chain(command: &str) -> Vec<String> {
+    let mut parts = vec![command.replace("2>&1", " ")];
+    for sep in ["&&", "||", ";", "|"] {
+        parts = parts
+            .iter()
+            .flat_map(|p| p.split(sep).map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+    }
+    parts
+        .into_iter()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 fn is_shell_tool(tool: &str) -> bool {
@@ -150,6 +197,41 @@ pub fn is_removal_rule(rule: &str) -> bool {
 
 /// Deny rules passed to the CLI so removals are never silently allowed.
 pub fn removal_rules() -> Vec<String> {
+    removal_rules_except(&[])
+}
+
+/// `removal_rules` without the rules that would block the removals the user just approved,
+/// so only that kind of removal (e.g. `rm`) goes through; other kinds stay blocked.
+pub fn removal_rules_except(approved: &[String]) -> Vec<String> {
+    let approved: Vec<String> = approved.iter().map(|c| c.to_lowercase()).collect();
+    let blocks_approved = |pattern: &str| {
+        let core = pattern
+            .trim_end_matches(":*")
+            .trim_matches('*')
+            .trim()
+            .to_lowercase();
+        approved.iter().any(|c| contains_words(c, &core))
+    };
+    removal_rule_patterns()
+        .into_iter()
+        .filter(|(_, p)| !blocks_approved(p))
+        .map(|(tool, p)| format!("{tool}({p})"))
+        .collect()
+}
+
+/// Whether `words` (one or more words, or `-delete`) appears in `command` as whole words.
+fn contains_words(command: &str, words: &str) -> bool {
+    let tokens: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || ";&|()`<>\"'".contains(c))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.rsplit(['/', '\\']).next().unwrap_or(w))
+        .map(|w| w.strip_suffix(".exe").unwrap_or(w))
+        .collect();
+    let want: Vec<&str> = words.split_whitespace().collect();
+    !want.is_empty() && tokens.windows(want.len()).any(|w| w == want.as_slice())
+}
+
+fn removal_rule_patterns() -> Vec<(&'static str, &'static str)> {
     let mut rules = Vec::new();
     for tool in ["Bash", "PowerShell"] {
         for p in [
@@ -166,13 +248,13 @@ pub fn removal_rules() -> Vec<String> {
             "Remove-Item:*",
             "* Remove-Item *",
             "ri:*",
-            "*-delete*",
+            "* -delete*",
             "git clean:*",
             "git rm:*",
             "trash:*",
             "trash-put:*",
         ] {
-            rules.push(format!("{tool}({p})"));
+            rules.push((tool, p));
         }
     }
     rules
@@ -192,7 +274,12 @@ pub(crate) fn parse_denials(result: &Value) -> Vec<Denial> {
                 .find_map(|k| input[*k].as_str())
                 .unwrap_or("")
                 .to_owned();
-            Some(Denial { tool, detail })
+            let tool_use_id = d["tool_use_id"].as_str().unwrap_or("").to_owned();
+            Some(Denial {
+                tool,
+                detail,
+                tool_use_id,
+            })
         })
         .collect()
 }
@@ -205,6 +292,7 @@ mod tests {
         Denial {
             tool: "Bash".into(),
             detail: c.into(),
+            tool_use_id: String::new(),
         }
     }
 
@@ -265,8 +353,39 @@ mod tests {
         let web = Denial {
             tool: "WebFetch".into(),
             detail: "https://x.y".into(),
+            tool_use_id: String::new(),
         };
         assert_eq!(web.lasting_rule().as_deref(), Some("WebFetch"));
+    }
+
+    #[test]
+    fn lasting_rules_cover_each_part_of_a_chain() {
+        assert_eq!(
+            bash("cd app && npm test 2>&1 | tail -20").lasting_rules(),
+            ["Bash(cd:*)", "Bash(npm test:*)", "Bash(tail:*)"]
+        );
+        assert_eq!(bash("git status").lasting_rules(), ["Bash(git status:*)"]);
+        assert!(bash("cd x && rm y").lasting_rules().is_empty());
+        assert!(bash("ls && echo $(whoami)").lasting_rules().is_empty());
+        assert!(bash("ls > out.txt").lasting_rules().is_empty());
+    }
+
+    #[test]
+    fn approved_removal_lifts_only_its_own_rules() {
+        let all = removal_rules();
+        let has = |rules: &[String], r: &str| rules.iter().any(|x| x == r);
+        let left = removal_rules_except(&["rm -rf build".into()]);
+        assert!(!has(&left, "Bash(rm:*)") && !has(&left, "Bash(* rm *)"));
+        assert!(has(&left, "Bash(rmdir:*)"));
+        assert!(has(&left, "PowerShell(Remove-Item:*)"));
+        assert!(has(&left, "Bash(git clean:*)"));
+        assert!(left.len() < all.len());
+        let left = removal_rules_except(&["Remove-Item -Recurse .\\dist".into()]);
+        assert!(!has(&left, "PowerShell(Remove-Item:*)"));
+        assert!(has(&left, "Bash(rm:*)"));
+        let left = removal_rules_except(&["find . -name '*.o' -delete".into()]);
+        assert!(!has(&left, "Bash(* -delete*)"));
+        assert_eq!(removal_rules_except(&[]), all);
     }
 
     #[test]
@@ -284,6 +403,7 @@ mod tests {
         let d = parse_denials(&v);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].detail, "rm victim.txt");
+        assert_eq!(d[0].tool_use_id, "t");
         assert!(d[0].is_removal());
     }
 }
