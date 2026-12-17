@@ -1,5 +1,14 @@
 # claude-ide
 
+<p align="center">
+  <img src="docs/screenshots/editor-chat.png" alt="claude-ide: the editor with the AI chat open next to the code, continuing one conversation across two accounts" width="900">
+</p>
+
+<p align="center">
+  <b>One editor, all your AI subscriptions, one chat history.</b><br>
+  No API keys: it runs the official CLIs you already pay for.
+</p>
+
 A fast, native code editor with a built-in AI chat, written in Rust. It does not talk to any
 AI service itself: it drives the command-line tools you already have (`claude`, `cursor-agent`)
 as subprocesses, each signed in under your own account. That lets you keep **several
@@ -28,6 +37,27 @@ history** across all of them, switching explicitly whenever you like.
 - **Extensions**: themes, snippets, code completion and commands, written by anyone as a
   folder (optionally with sandboxed WebAssembly code), checked before installing and limited to
   the permissions you approve. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/accounts.png" alt="Accounts: two Claude accounts and a Cursor account, all signed in"></td>
+    <td width="50%"><img src="docs/screenshots/skills.png" alt="Skills: bundled skills, enabled per account"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Accounts</b>: each signs in through its own CLI</td>
+    <td align="center"><b>Skills</b>: installed into every account</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/palette.png" alt="The command palette"></td>
+    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings: what the agent may do, and how much history a new account gets"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Command palette</b></td>
+    <td align="center"><b>Settings</b>: you decide what the agent may do</td>
+  </tr>
+</table>
 
 ## Privacy and safety
 
