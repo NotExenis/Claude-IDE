@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: NotExenis.Sennit
+PackageVersion: 0.1.8
+PackageLocale: en-US
+Publisher: NotExenis
+PublisherUrl: https://github.com/NotExenis
+PublisherSupportUrl: https://github.com/NotExenis/Sennit/issues
+PackageName: Sennit
+PackageUrl: https://github.com/NotExenis/Sennit
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/NotExenis/Sennit/blob/main/LICENSE-MIT
+ShortDescription: Native code editor with an AI chat that uses your Claude, Cursor and OpenAI CLI subscriptions.
+Description: |-
+  Sennit is a fast, native code editor with a built-in AI chat, written in Rust. It needs no API keys:
+  it runs the official command-line tools you already use (Claude Code, the OpenAI Codex CLI), each
+  signed in to your own account through that tool's own login. You can keep several accounts and one
+  chat history; switching accounts is always your own action.
+Moniker: sennit
+Tags:
+- ai
+- claude
+- code-editor
+- editor
+- ide
+- rust
+ReleaseNotesUrl: https://github.com/NotExenis/Sennit/releases/tag/v0.1.8
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

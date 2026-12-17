@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: NotExenis.Sennit
+PackageVersion: 0.1.8
+InstallerType: inno
+Scope: user
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+UpgradeBehavior: install
+ProductCode: '{d3124cc0-cbcb-4a87-8f91-f88e99bbd80f}_is1'
+ReleaseDate: 2026-12-17
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/NotExenis/Sennit/releases/download/v0.1.8/claude-ide-0.1.8-windows-x64-setup.exe
+  InstallerSha256: C16851F2907642FC93D57B527B0119052F4C73004A5537F85F0198E72FC6C73C
+ManifestType: installer
+ManifestVersion: 1.9.0
