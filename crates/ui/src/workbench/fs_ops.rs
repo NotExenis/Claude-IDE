@@ -30,21 +30,26 @@ pub(crate) struct DraggedPath {
 /// The small label that follows the pointer while dragging.
 pub(crate) struct DragGhost {
     pub name: String,
+    /// Where the row was grabbed.
+    pub grab: Point<Pixels>,
 }
 
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .text_sm()
-            .text_color(theme.foreground)
-            .child(self.name.clone())
+        crate::widgets::at_pointer(
+            self.grab,
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .text_sm()
+                .text_color(theme.foreground)
+                .child(self.name.clone()),
+        )
     }
 }
 

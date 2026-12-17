@@ -19,22 +19,26 @@ pub(crate) struct DraggedTermTab {
 }
 
 /// The label that follows the mouse while a tab is dragged.
-pub(crate) struct TabGhost(pub String);
+/// `.1` = where the tab was grabbed, so the label stays under the pointer.
+pub(crate) struct TabGhost(pub String, pub Point<Pixels>);
 
 impl Render for TabGhost {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.primary.opacity(0.6))
-            .text_color(theme.foreground)
-            .text_sm()
-            .shadow_md()
-            .child(self.0.clone())
+        crate::widgets::at_pointer(
+            self.1,
+            div()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.primary.opacity(0.6))
+                .text_color(theme.foreground)
+                .text_sm()
+                .shadow_md()
+                .child(self.0.clone()),
+        )
     }
 }
 

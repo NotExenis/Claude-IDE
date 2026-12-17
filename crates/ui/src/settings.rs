@@ -128,7 +128,7 @@ pub const CATEGORIES: &[&str] = &[
 /// Every setting. The key is also the database key (the first few predate this registry).
 pub const DEFS: &[Def] = &[
     // ---- General ----
-    b("restore_workspace", "General", "Reopen the last folder at startup", "Local folders and, when the server lets you in without a prompt, remote ones.", true),
+    b("restore_workspace", "General", "Reopen the last folder at startup", "With its open files (cursor positions too), expanded folders, chat and terminal. Remote folders reconnect when the server lets you in without a prompt; their files are not reopened.", true),
     n("ui_font_size", "General", "Interface font size", "Text size of the whole interface (not the editor or terminal).", 14, 11, 20, 1, "px"),
     b("check_updates", "General", "Check for updates at startup", "Asks GitHub once, anonymously, whether a newer release exists and tells you. It never downloads or installs anything. Off by default; you can also check by hand under About.", false),
     Def {

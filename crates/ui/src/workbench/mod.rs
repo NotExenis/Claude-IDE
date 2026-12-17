@@ -27,6 +27,8 @@ mod models;
 mod palette;
 mod remote_ai;
 mod remote_dialog;
+mod restore;
+pub(crate) use restore::saved_window_bounds;
 mod scm;
 mod scm_ops;
 mod scm_view;
@@ -517,16 +519,34 @@ pub struct Workbench {
     pub(crate) dragging_tab: Option<usize>,
     pub(crate) dragging_term: Option<u64>,
     pub(crate) term_order: Vec<u64>,
+    /// The last session JSON written (`restore.rs`), so unchanged state is not rewritten.
+    pub(crate) session_saved: String,
+    /// True while the previous session's tabs are being reopened: nothing is saved then,
+    /// so a half-restored state never replaces the saved one.
+    pub(crate) restoring: bool,
+    /// The chat's "Agent changed N files" panel shows only its header (setting `changes_folded`).
+    pub(crate) changes_folded: bool,
+}
+
+/// The app's data folder (database, account folders, skills, extensions).
+pub(crate) fn data_root() -> PathBuf {
+    directories::ProjectDirs::from("", "", crate::brand::DATA_DIR_NAME)
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 impl Workbench {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let root = directories::ProjectDirs::from("", "", crate::brand::DATA_DIR_NAME)
-            .map(|d| d.data_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let root = data_root();
         let _ = std::fs::create_dir_all(root.join("accounts"));
         let _ = std::fs::create_dir_all(root.join("scratch"));
         let db = Db::open(&root.join("app.db")).expect("open database");
+        let session = crate::session::Session::from_json(
+            &db.get_setting(crate::session::SETTING)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
 
         let name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Account name (e.g. Work)"));
@@ -940,12 +960,28 @@ impl Workbench {
             dragging_tab: None,
             dragging_term: None,
             term_order: Vec::new(),
+            session_saved: String::new(),
+            restoring: false,
+            changes_folded: false,
         };
+        this.changes_folded = this
+            .db
+            .get_setting("changes_folded")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("on");
         // Warn before closing the window with unsaved edits (a second close discards).
         let me = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
-            me.update(cx, |this, cx| this.should_close(cx))
-                .unwrap_or(true)
+        window.on_window_should_close(cx, move |window, cx| {
+            me.update(cx, |this, cx| {
+                let close = this.should_close(cx);
+                if close {
+                    this.save_session(window, cx);
+                }
+                close
+            })
+            .unwrap_or(true)
         });
         this.check_all_accounts(window, cx);
         // Usage changes while you work elsewhere (other tools share the account): ask again now and then.
@@ -1084,6 +1120,7 @@ impl Workbench {
             this.set_workspace(dir, window, cx);
         }
         if this.settings.bool("restore_workspace") {
+            this.restore_session(session, window, cx);
             this.restore_remote(window, cx);
         }
         // Developer aids for screenshot checks: open the palette / run a search at startup.

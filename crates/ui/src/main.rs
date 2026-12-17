@@ -13,6 +13,7 @@ mod perf;
 mod provider;
 mod recent;
 mod reorder;
+mod session;
 mod settings;
 mod terminal_keys;
 mod theme;
@@ -32,12 +33,12 @@ fn main() {
             gpui_kit::init(cx);
             theme::install(cx);
             // Shortcuts are installed by the workbench once it has read the user's changes.
+            // The size (and maximized state) the app was closed with, else a default.
+            let bounds = workbench::saved_window_bounds(cx).unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))
+            });
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1280.), px(800.)),
-                    cx,
-                ))),
+                window_bounds: Some(bounds),
                 // Our own title bar: no system decorations (client-side), drawn by
                 // `Workbench::view_titlebar`.
                 titlebar: Some(TitlebarOptions {

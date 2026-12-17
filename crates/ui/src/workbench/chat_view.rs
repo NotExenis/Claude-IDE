@@ -522,11 +522,65 @@ impl Workbench {
         })
     }
 
+    /// Folds or unfolds the "Agent changed N files" panel; the choice is kept across restarts.
+    pub(crate) fn toggle_changes_folded(&mut self, cx: &mut Context<Self>) {
+        self.changes_folded = !self.changes_folded;
+        let v = if self.changes_folded { "on" } else { "off" };
+        let _ = self.db.set_setting("changes_folded", v);
+        cx.notify();
+    }
+
     fn changes_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.changes.is_empty() || self.changes_chat != self.current {
             return None;
         }
         let theme = cx.theme().clone();
+        let folded = self.changes_folded;
+        let count = |sign: char| -> usize {
+            self.changes
+                .iter()
+                .filter(|c| !c.reverted)
+                .map(|c| c.diff.iter().filter(|l| l.starts_with(sign)).count())
+                .sum()
+        };
+        let header = div()
+            .id("changes-fold")
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .on_click(cx.listener(|this, _, _w, cx| this.toggle_changes_folded(cx)))
+            .child(
+                Icon::new(if folded {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .with_size(Size::XSmall),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Agent changed {} file(s)", self.changes.len())),
+            )
+            // Folded: the totals stand in for the per-file rows.
+            .when(folded, |d| {
+                d.child(
+                    div()
+                        .text_color(theme.success)
+                        .child(format!("+{}", count('+'))),
+                )
+                .child(
+                    div()
+                        .text_color(theme.danger)
+                        .child(format!("−{}", count('-'))),
+                )
+            });
         let mut col = div()
             .flex()
             .flex_col()
@@ -536,13 +590,10 @@ impl Workbench {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary)
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Agent changed {} file(s)", self.changes.len())),
-            );
+            .child(header);
+        if folded {
+            return Some(col.into_any_element());
+        }
         for (i, c) in self.changes.iter().enumerate() {
             let added = c.diff.iter().filter(|l| l.starts_with('+')).count();
             let removed = c.diff.iter().filter(|l| l.starts_with('-')).count();

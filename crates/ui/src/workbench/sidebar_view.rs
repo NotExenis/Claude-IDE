@@ -684,9 +684,10 @@ impl Workbench {
                     .hover(|d| d.bg(theme.list_hover))
             })
             .when(is_selected && !is_active, |d| d.bg(theme.list_hover))
-            .on_drag(DraggedPath { path: drag_path }, move |_, _, _, cx| {
+            .on_drag(DraggedPath { path: drag_path }, move |_, grab, _, cx| {
                 cx.new(|_| DragGhost {
                     name: drag_name.clone(),
+                    grab,
                 })
             })
             .drag_over::<DraggedPath>(move |d, _, _, _| d.bg(theme_drop))
@@ -908,6 +909,7 @@ impl Workbench {
         TitleBar::new()
             .on_close_window(cx.listener(|this, _, window, cx| {
                 if this.should_close(cx) {
+                    this.save_session(window, cx);
                     window.remove_window();
                 }
             }))

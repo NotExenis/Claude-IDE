@@ -649,7 +649,7 @@ impl Workbench {
         .detach();
     }
 
-    fn add_tab(
+    pub(super) fn add_tab(
         &mut self,
         path: PathBuf,
         text: String,

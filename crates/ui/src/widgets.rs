@@ -103,6 +103,26 @@ pub fn chip(
         .child(div().min_w_0().truncate().child(label.into()))
 }
 
+/// How far the pointer sits inside a drag label, from its top-left corner.
+const GHOST_NUDGE: f32 = 10.;
+
+/// Where a drag label goes inside its drag view so that it shows at the pointer.
+/// gpui draws a drag view at the pointer minus the spot where the element was grabbed
+/// (`grab`), so a bare label would sit at the dragged element's left edge.
+pub fn ghost_inset(grab: Point<Pixels>) -> Point<Pixels> {
+    point(
+        (grab.x - px(GHOST_NUDGE)).max(px(0.)),
+        (grab.y - px(GHOST_NUDGE)).max(px(0.)),
+    )
+}
+
+/// Wraps a drag label so it follows the pointer where the user grabbed, not the
+/// dragged element's left edge. `grab` is the offset gpui passes to `on_drag`.
+pub fn at_pointer(grab: Point<Pixels>, label: impl IntoElement) -> Div {
+    let inset = ghost_inset(grab);
+    div().pl(inset.x).pt(inset.y).child(label)
+}
+
 /// A small colored dot.
 pub fn dot(color: Hsla) -> Div {
     div().flex_none().size(px(7.)).rounded_full().bg(color)
@@ -224,5 +244,21 @@ pub fn file_icon(name: &str) -> IconName {
         "md" | "txt" => IconName::FileText,
         "toml" | "json" | "yaml" | "yml" | "lock" => IconName::FileCog,
         _ => IconName::File,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn drag_label_lands_at_the_grab_point() {
+        // Grabbed far right on a wide bar: the label moves right with it.
+        assert_eq!(
+            ghost_inset(point(px(400.), px(11.))),
+            point(px(390.), px(1.))
+        );
+        // Grabbed at the very edge: never a negative inset.
+        assert_eq!(ghost_inset(point(px(3.), px(0.))), point(px(0.), px(0.)));
     }
 }

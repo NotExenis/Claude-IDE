@@ -14,6 +14,8 @@ impl Workbench {
     /// Runs every two seconds while the window is focused.
     pub(crate) fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _t = crate::perf::timer("tick (main thread part)", 2);
+        // Also while unfocused: the window size can change then.
+        self.save_session(window, cx);
         if !window.is_window_active() {
             return;
         }

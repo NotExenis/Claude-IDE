@@ -1,0 +1,185 @@
+//! Saving what is open (tabs, cursor lines, expanded folders, side bar, chat, terminal,
+//! window size) and bringing it back at the next start. The format lives in
+//! `crate::session`.
+
+use super::files::read_text;
+use super::{SidebarMode, Workbench};
+use crate::bridge;
+use crate::session::{SavedTab, SavedWindow, Session, MAX_TABS, SETTING};
+use gpui_kit::component::input::Position;
+use gpui_kit::*;
+use std::path::PathBuf;
+
+/// The window size the last session ended with, for `main` to open the window with.
+pub(crate) fn saved_window_bounds(cx: &App) -> Option<WindowBounds> {
+    let db = store::Db::open(&super::data_root().join("app.db")).ok()?;
+    let w = Session::from_json(&db.get_setting(SETTING).ok().flatten()?).window?;
+    let bounds = Bounds::centered(None, size(px(w.width), px(w.height)), cx);
+    Some(if w.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    })
+}
+
+fn sidebar_name(mode: &SidebarMode) -> &'static str {
+    match mode {
+        SidebarMode::Files => "files",
+        SidebarMode::Search => "search",
+        SidebarMode::Git => "git",
+        SidebarMode::Chats => "chats",
+    }
+}
+
+impl Workbench {
+    /// What is open right now.
+    fn capture_session(&self, window: &Window, cx: &App) -> Session {
+        // Remote folders reconnect through `last_remote`; their tabs are not reopened.
+        let local = self.workspace.as_ref().filter(|_| self.remote.is_none());
+        let tabs = if local.is_some() {
+            self.tabs
+                .iter()
+                .take(MAX_TABS)
+                .map(|t| {
+                    let pos = t.editor.read(cx).cursor_position();
+                    SavedTab {
+                        path: t.path.to_string_lossy().into_owned(),
+                        line: pos.line,
+                        col: pos.character,
+                        preview: t.preview,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut expanded: Vec<String> = match local {
+            Some(root) => self
+                .expanded
+                .iter()
+                .filter(|p| p.starts_with(root) && *p != root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            None => Vec::new(),
+        };
+        expanded.sort();
+        let window = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+        };
+        Session {
+            workspace: local.map(|p| p.to_string_lossy().into_owned()),
+            tabs,
+            active: self.active,
+            expanded,
+            sidebar: sidebar_name(&self.sidebar).into(),
+            chat: self.current,
+            chat_open: self.chat_visible(),
+            terminal_open: self.show_terminal && self.terminal.is_some(),
+            window: Some(SavedWindow {
+                width: f32::from(window.0.size.width),
+                height: f32::from(window.0.size.height),
+                maximized: window.1,
+            }),
+        }
+    }
+
+    /// Stores what is open, if it changed since the last save. Cheap enough for the 2 s tick.
+    pub(crate) fn save_session(&mut self, window: &Window, cx: &App) {
+        if self.restoring {
+            return;
+        }
+        let json = self.capture_session(window, cx).to_json();
+        if json != self.session_saved {
+            let _ = self.db.set_setting(SETTING, &json);
+            self.session_saved = json;
+        }
+    }
+
+    /// Brings back the previous session on top of the reopened folder (`set_workspace` ran
+    /// already). Files are read off the UI thread; missing ones are skipped.
+    pub(crate) fn restore_session(
+        &mut self,
+        s: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = self.workspace.clone().filter(|_| self.remote.is_none()) {
+            for dir in &s.expanded {
+                let dir = PathBuf::from(dir);
+                if dir.starts_with(&root) && dir.is_dir() && self.expanded.insert(dir.clone()) {
+                    self.load_dir(dir, window, cx);
+                }
+            }
+            let (tabs, active) = s.tabs_for(&root.to_string_lossy());
+            if !tabs.is_empty() {
+                self.reopen_tabs(tabs.to_vec(), active, window, cx);
+            }
+        }
+        match s.sidebar.as_str() {
+            "search" => self.sidebar = SidebarMode::Search,
+            "chats" => self.sidebar = SidebarMode::Chats,
+            "git" if self.workspace.is_some() => self.show_source_control(window, cx),
+            _ => {}
+        }
+        if let Some(id) = s.chat.filter(|id| self.chats.iter().any(|c| c.id == *id)) {
+            self.select_chat(id, window, cx);
+        }
+        if s.chat_open {
+            self.show_chat_pane();
+        } else {
+            self.welcome_chat = false;
+            if !s.tabs.is_empty() {
+                self.show_chat = false;
+            }
+        }
+        if s.terminal_open && !self.show_terminal {
+            self.toggle_terminal(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn reopen_tabs(
+        &mut self,
+        tabs: Vec<SavedTab>,
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoring = true;
+        let active_path = PathBuf::from(&tabs[active].path);
+        cx.spawn_in(window, async move |this, cx| {
+            let paths: Vec<PathBuf> = tabs.iter().map(|t| PathBuf::from(&t.path)).collect();
+            let read = bridge::run(async move {
+                let mut out = Vec::with_capacity(paths.len());
+                for p in paths {
+                    out.push(read_text(None, &p).await.ok());
+                }
+                out
+            })
+            .await
+            .unwrap_or_default();
+            this.update_in(cx, |this, window, cx| {
+                for (t, file) in tabs.iter().zip(read) {
+                    let Some((text, stamp)) = file else { continue };
+                    let path = PathBuf::from(&t.path);
+                    this.add_tab(path.clone(), text, stamp, t.preview, window, cx);
+                    if let Some(tab) = this.tabs.iter().find(|x| x.path == path) {
+                        tab.editor.update(cx, |e, cx| {
+                            e.set_cursor_position(Position::new(t.line, t.col), window, cx)
+                        });
+                    }
+                }
+                if let Some(i) = this.tabs.iter().position(|x| x.path == active_path) {
+                    this.active = i;
+                    let editor = this.tabs[i].editor.clone();
+                    editor.update(cx, |e, cx| e.focus(window, cx));
+                }
+                this.restoring = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}

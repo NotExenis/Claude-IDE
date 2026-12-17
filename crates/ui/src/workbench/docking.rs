@@ -15,20 +15,24 @@ use gpui_kit::*;
 pub(crate) struct DraggedPanel(pub Panel);
 
 /// The small label that follows the mouse while a panel is dragged.
-struct PanelGhost(&'static str);
+/// The label that follows the pointer while a panel is dragged; `.1` = where the bar was grabbed.
+struct PanelGhost(&'static str, Point<Pixels>);
 
 impl Render for PanelGhost {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.primary)
-            .text_color(theme.primary_foreground)
-            .text_xs()
-            .shadow_md()
-            .child(self.0)
+        crate::widgets::at_pointer(
+            self.1,
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.primary)
+                .text_color(theme.primary_foreground)
+                .text_xs()
+                .shadow_md()
+                .child(self.0),
+        )
     }
 }
 
@@ -378,11 +382,6 @@ impl Workbench {
             .when(dragging, |d| d.bg(theme.primary.opacity(0.15)))
             .hover(|s| s.bg(theme.list_hover))
             .child(
-                Icon::new(IconName::GripHorizontal)
-                    .with_size(px(12.))
-                    .text_color(theme.muted_foreground.opacity(0.7)),
-            )
-            .child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -415,13 +414,13 @@ impl Workbench {
                         .on_click(cx.listener(move |this, _, _w, cx| this.hide_panel(panel, cx))),
                     ),
             )
-            .on_drag(DraggedPanel(panel), move |d, _, _, cx| {
+            .on_drag(DraggedPanel(panel), move |d, grab, _, cx| {
                 me.update(cx, |this, cx| {
                     this.panel_drag = Some(d.0);
                     cx.notify();
                 })
                 .ok();
-                cx.new(|_| PanelGhost(d.0.label()))
+                cx.new(|_| PanelGhost(d.0.label(), grab))
             })
     }
 

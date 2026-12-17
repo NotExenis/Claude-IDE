@@ -76,13 +76,13 @@ impl Workbench {
                             from: i,
                             name: name.clone(),
                         },
-                        move |d, _, _, cx| {
+                        move |d, grab, _, cx| {
                             me.update(cx, |this, cx| {
                                 this.dragging_tab = Some(d.from);
                                 cx.notify();
                             })
                             .ok();
-                            cx.new(|_| super::tab_drag::TabGhost(d.name.clone()))
+                            cx.new(|_| super::tab_drag::TabGhost(d.name.clone(), grab))
                         },
                     )
                     .drag_over::<super::tab_drag::DraggedTab>(move |s, d, _, _| {

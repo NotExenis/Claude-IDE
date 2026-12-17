@@ -1068,13 +1068,13 @@ impl Workbench {
                                     id,
                                     title: title.clone(),
                                 },
-                                move |d, _, _, cx| {
+                                move |d, grab, _, cx| {
                                     me.update(cx, |this, cx| {
                                         this.dragging_term = Some(d.id);
                                         cx.notify();
                                     })
                                     .ok();
-                                    cx.new(|_| super::tab_drag::TabGhost(d.title.clone()))
+                                    cx.new(|_| super::tab_drag::TabGhost(d.title.clone(), grab))
                                 },
                             )
                             .drag_over::<super::tab_drag::DraggedTermTab>(move |s, d, _, _| {
