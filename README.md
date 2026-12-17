@@ -1,7 +1,7 @@
-# claude-ide
+# Sennit
 
 <p align="center">
-  <img src="docs/screenshots/editor-chat.png" alt="claude-ide: the editor with the AI chat open next to the code, continuing one conversation across two accounts" width="900">
+  <img src="docs/screenshots/editor-chat.png" alt="Sennit: the editor with the AI chat open next to the code, continuing one conversation across two accounts" width="900">
 </p>
 
 <p align="center">
@@ -17,7 +17,8 @@ history** across all of them, switching explicitly whenever you like.
 
 > **Status: early.** Developed and used daily on Linux. Windows and macOS are being brought
 > up (see [Platforms](#platforms)). Expect rough edges and breaking changes.
-> The name is a placeholder; see [docs/ROADMAP.md](docs/ROADMAP.md).
+> The app was called `claude-ide` before; the release files and the data folder still use
+> that name.
 
 ## What it does
 
@@ -42,7 +43,7 @@ history** across all of them, switching explicitly whenever you like.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/accounts.png" alt="Accounts: two Claude accounts and a Cursor account, all signed in"></td>
+    <td width="50%"><img src="docs/screenshots/accounts.png" alt="Accounts: two Claude accounts, a Cursor account and an OpenAI account, all signed in"></td>
     <td width="50%"><img src="docs/screenshots/skills.png" alt="Skills: bundled skills, enabled per account"></td>
   </tr>
   <tr>
@@ -89,7 +90,7 @@ Windows is the next focus. If you try it, bug reports with details are very welc
 
 ## Install
 
-Download from the [Releases](https://github.com/NotExenis/Claude-IDE/releases) page (verify the
+Download from the [Releases](https://github.com/NotExenis/Sennit/releases) page (verify the
 file against `SHA256SUMS`; releases also carry GitHub build-provenance attestations):
 
 - **Linux**: `claude-ide-<version>-x86_64.AppImage`. `chmod +x` it and run it. For the icon in

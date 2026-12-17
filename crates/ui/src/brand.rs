@@ -1,10 +1,15 @@
 //! The app's name in one place. Changing the product name should touch this file (plus the
-//! theme file and the extension SDK), not the code that uses it.
+//! theme file and the packaging), not the code that uses it.
+//!
+//! The shipped name is "Sennit". The internal identifiers below still say `claude-ide`
+//! on purpose: existing installs keep their data in that folder, the desktop entry and icon
+//! are matched by the app id, and older versions find updates by the release file names.
 
 /// Shown in the title bar and the window title.
-pub const APP_NAME: &str = "claude-ide";
+pub const APP_NAME: &str = "Sennit";
 
-/// Folder name under the user's data directory (chats, accounts, extensions).
+/// Folder name under the user's data directory (chats, accounts, extensions). Do not change:
+/// existing installs would lose their chats and accounts.
 pub const DATA_DIR_NAME: &str = "claude-ide";
 
 /// Reverse-DNS style id the window system uses to match the window to its desktop entry
@@ -26,4 +31,4 @@ pub fn logo() -> std::sync::Arc<gpui_kit::Image> {
 }
 
 /// The GitHub repository releases are published to (`owner/name`). Update this with the name.
-pub const REPO: &str = "NotExenis/Claude-IDE";
+pub const REPO: &str = "NotExenis/Sennit";

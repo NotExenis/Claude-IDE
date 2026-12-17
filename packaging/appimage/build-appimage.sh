@@ -15,7 +15,7 @@ out="${3:-dist}"
 here="$(cd "$(dirname "$0")/../.." && pwd)"
 tool="${APPIMAGETOOL:-appimagetool}"
 repo_owner="${REPO_OWNER:-NotExenis}"
-repo_name="${REPO_NAME:-Claude-IDE}"
+repo_name="${REPO_NAME:-Sennit}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

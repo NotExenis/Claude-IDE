@@ -827,8 +827,9 @@ fn valid_stash_id(id: &str) -> Result<(), String> {
 
 /// Saves all changes (untracked files too) and cleans the working tree.
 pub fn stash_save(root: &Path, message: &str) -> Result<String, String> {
+    let fallback = format!("Saved from {}", crate::brand::APP_NAME);
     let msg = if message.trim().is_empty() {
-        "Saved from Claude IDE"
+        fallback.as_str()
     } else {
         message.trim()
     };
@@ -853,9 +854,10 @@ pub fn discard_tracked(root: &Path, paths: &[String]) -> Result<String, String> 
     if paths.is_empty() {
         return Ok(String::new());
     }
+    let label = format!("Discarded from {}", crate::brand::APP_NAME);
     run_owned(
         root,
-        &with_paths(&["stash", "push", "-m", "Discarded from Claude IDE"], paths),
+        &with_paths(&["stash", "push", "-m", label.as_str()], paths),
     )
 }
 

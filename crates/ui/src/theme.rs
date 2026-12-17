@@ -6,8 +6,8 @@ use gpui_kit::*;
 use std::rc::Rc;
 
 const THEME_JSON: &str = include_str!("../assets/theme.json");
-const THEME_NAME: &str = "Claude IDE Dark";
-const LIGHT_THEME_NAME: &str = "Claude IDE Light";
+const THEME_NAME: &str = "Sennit Dark";
+const LIGHT_THEME_NAME: &str = "Sennit Light";
 
 pub fn install(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);

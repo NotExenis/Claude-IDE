@@ -11,13 +11,13 @@
 
 [Setup]
 AppId={{d3124cc0-cbcb-4a87-8f91-f88e99bbd80f}
-AppName=claude-ide
+AppName=Sennit
 AppVersion={#AppVersion}
 AppPublisher=The contributors
-AppPublisherURL=https://github.com/NotExenis/Claude-IDE
-AppSupportURL=https://github.com/NotExenis/Claude-IDE/issues
+AppPublisherURL=https://github.com/NotExenis/Sennit
+AppSupportURL=https://github.com/NotExenis/Sennit/issues
 DefaultDirName={autopf}\claude-ide
-DefaultGroupName=claude-ide
+DefaultGroupName=Sennit
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
@@ -39,12 +39,17 @@ Source: "{#SourceDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
+; Shortcuts from before the rename (the app was called claude-ide).
+[InstallDelete]
+Type: files; Name: "{autoprograms}\claude-ide.lnk"
+Type: files; Name: "{autodesktop}\claude-ide.lnk"
+
 [Icons]
-Name: "{autoprograms}\claude-ide"; Filename: "{app}\claude-ide.exe"
-Name: "{autodesktop}\claude-ide"; Filename: "{app}\claude-ide.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Sennit"; Filename: "{app}\claude-ide.exe"
+Name: "{autodesktop}\Sennit"; Filename: "{app}\claude-ide.exe"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Run]
-Filename: "{app}\claude-ide.exe"; Description: "Start claude-ide"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\claude-ide.exe"; Description: "Start Sennit"; Flags: nowait postinstall skipifsilent

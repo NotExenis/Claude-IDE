@@ -4,9 +4,12 @@ Working notes on where the project is going. Not a promise.
 
 ## Before a first public release
 
-- **Pick a name** that does not use vendor trademarks (the current name contains "Claude"),
-  and rename the data folder, the extension SDK crate and the `CLAUDE_IDE_*` developer variables
-  in one pass. Do this before anyone has data or extensions to migrate.
+- **Name:** the shipped name is now **Sennit** (title bar, window, themes, desktop entry,
+  Windows Start menu). The GitHub repository is now `NotExenis/Sennit`. Still `claude-ide` on purpose: the data folder (existing
+  installs keep their chats and accounts), the app id, the release file names (older versions find
+  updates by them), the signing namespace, the extension SDK crate and the `CLAUDE_IDE_*`
+  developer variables. Renaming any of those needs a migration (move the data folder on first
+  start) and a transition release that understands both file names.
 - **Windows**: run the UI and fix what breaks (it type-checks but has not been run); installer
   and code signing; app icon; ConPTY terminal polish; decide how to ship remote work without
   OpenSSH multiplexing (a persistent `ssh` process speaking a small protocol would fix it).

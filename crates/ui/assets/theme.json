@@ -1,10 +1,10 @@
 {
- "name": "Claude IDE",
- "author": "claude-ide",
+ "name": "Sennit",
+ "author": "Sennit contributors",
  "themes": [
   {
    "is_default": true,
-   "name": "Claude IDE Dark",
+   "name": "Sennit Dark",
    "mode": "dark",
    "colors": {
     "accent.background": "#232834",
@@ -219,7 +219,7 @@
   },
   {
    "is_default": false,
-   "name": "Claude IDE Light",
+   "name": "Sennit Light",
    "mode": "light",
    "colors": {
     "accent.background": "#e6e9f2",

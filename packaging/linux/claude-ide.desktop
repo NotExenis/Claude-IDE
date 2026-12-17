@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=claude-ide
+Name=Sennit
 Comment=Native code editor with a built-in AI chat
 Exec=claude-ide
 Icon=claude-ide

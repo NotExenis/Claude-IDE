@@ -67,16 +67,6 @@ impl Workbench {
             .bg(theme.title_bar)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(
-                div()
-                    .mb_3()
-                    .size(px(30.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_lg()
-                    .child(img(crate::brand::logo()).size(px(28.))),
-            )
             .child(rail_button(
                 "rail-files",
                 IconName::Files,
