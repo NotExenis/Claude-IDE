@@ -18,7 +18,7 @@ history** across all of them, switching explicitly whenever you like.
 > **Status: early.** Expect rough edges and breaking changes.
 > - **Linux:** mostly tested. It is developed and used daily there.
 > - **Windows:** builds and has a download, but is **untested**: it has not been run yet.
-> - **macOS:** **untested**, and the app is not built for it yet (build from source at your own risk).
+> - **macOS:** builds and has a download, but is **untested**: it has not been run yet.
 >
 > Details per feature are under [Platforms](#platforms).
 > The app was called `claude-ide` before; the release files and the data folder still use
@@ -78,14 +78,14 @@ history** across all of them, switching explicitly whenever you like.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Editor, chat, terminal, skills, extensions | mostly tested (developed here) | builds; **untested** | **untested**; UI not built yet |
+| Editor, chat, terminal, skills, extensions | mostly tested (developed here) | builds; **untested** | builds; **untested** |
 | Claude CLI | yes | yes (native installer) | yes |
 | Cursor CLI | yes | **no** (Cursor ships no Windows CLI) | yes |
 | OpenAI Codex CLI (ChatGPT sign-in) | yes (**not yet tried with a real account**) | OpenAI calls native Windows experimental | yes |
 | SSH remote (files, search, terminal) | yes | yes, **key/agent logins only** (OpenSSH for Windows cannot share a connection) | yes |
 | AI on remote folders (`sshfs`) | yes | no | needs macFUSE (untested) |
 
-Windows is the next focus. If you try it, bug reports with details are very welcome.
+Windows and macOS are the next focus. If you try one, bug reports with details are very welcome.
 
 ## Install
 
@@ -116,6 +116,10 @@ file against `SHA256SUMS`; releases also carry GitHub build-provenance attestati
   (installs for your user, no administrator rights). The builds are **not code-signed yet**, so
   Windows SmartScreen will warn ("unrecognized app"): choose *More info* -> *Run anyway*, or build from
   source. A portable `claude-ide-<version>-windows-x64.zip` is attached as well.
+- **macOS** (**untested**, please report what breaks; macOS 11 or newer, Apple Silicon and Intel):
+  `claude-ide-<version>-macos-universal.dmg`. Open it and drag Sennit to Applications. The app is
+  **not signed with an Apple Developer ID or notarized yet**, so macOS blocks the first launch: open it
+  once, then choose *System Settings -> Privacy & Security -> Open Anyway*.
 
 ### Updates
 

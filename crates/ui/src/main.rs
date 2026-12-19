@@ -9,6 +9,7 @@ mod ext_completions;
 mod git;
 mod keymap;
 mod layout;
+mod login_path;
 mod perf;
 mod provider;
 mod recent;
@@ -27,6 +28,8 @@ use gpui_kit::*;
 use workbench::Workbench;
 
 fn main() {
+    // Before anything else starts a thread (it changes the environment).
+    login_path::adopt_login_shell_path();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {

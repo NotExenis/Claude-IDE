@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag like v0.1.0 (it must match the version in Cargo.toml). This builds an AppImage and a
-# tarball for Linux and an installer and a portable zip for Windows, writes SHA256SUMS, attests
+# tarball for Linux, an installer and a portable zip for Windows and a dmg (universal, ad-hoc
+# signed) for macOS, writes SHA256SUMS, attests
 # build provenance, and creates a DRAFT GitHub release for you to review and publish by hand.
 # Publishing it starts distribute.yml (AUR, pacman package, Scoop, winget; Flathub follows by itself).
 on:
@@ -105,9 +106,35 @@ jobs:
             dist/*-setup.exe
             dist/*-windows-x64.zip
 
+  macos:
+    name: app + dmg (macOS)
+    needs: version
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # One universal binary (Apple Silicon + Intel).
+      - run: cargo build --release --locked -p ui --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: |
+          lipo -create -output ui-universal \
+            target/aarch64-apple-darwin/release/ui target/x86_64-apple-darwin/release/ui
+          lipo -info ui-universal
+      - name: Third-party licenses
+        run: python3 scripts/third-party-licenses.py > THIRD_PARTY_LICENSES.txt
+      - name: Build Sennit.app and the dmg
+        run: packaging/macos/build-app.sh ui-universal "${{ needs.version.outputs.version }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.dmg
+
   publish:
     name: draft release
-    needs: [linux, windows]
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -45,6 +45,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --workspace --all-targets
+      # Smoke test of the release packaging (release.yml builds the real, universal one).
+      - name: Package Sennit.app (macOS)
+        if: runner.os == 'macOS'
+        run: packaging/macos/build-app.sh target/debug/ui 0.0.0 dist-smoke
       # Failing tests are also reported as annotations, readable on the run page without logs.
       - name: Test
         shell: bash

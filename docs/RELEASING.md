@@ -31,7 +31,7 @@
 ## Cutting a release
 
 1. Bump `version` in `Cargo.toml`, commit, and tag it: `git tag v0.2.0 && git push origin v0.2.0`.
-2. CI builds the AppImage and the Windows installer + zip, writes and signs `SHA256SUMS`, attests build
+2. CI builds the AppImage, the Windows installer + zip and the macOS dmg, writes and signs `SHA256SUMS`, attests build
    provenance, and creates a **draft** release. A draft is invisible to the app's update check.
 3. Review the draft, then publish it. From that moment installed apps can see it.
 

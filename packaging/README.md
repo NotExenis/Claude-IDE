@@ -9,7 +9,7 @@
   `install -Dm644 packaging/linux/claude-ide.desktop ~/.local/share/applications/`,
   `install -Dm644 packaging/icons/icon-256.png ~/.local/share/icons/hicolor/256x256/apps/claude-ide.png`.
 - Windows: embed `icons/icon.ico` in the executable when building the installer
-  (not wired into the build yet). macOS needs an `.icns` made from the PNGs.
+  (not wired into the build yet). The macOS `.icns` is made from the PNGs by `macos/build-app.sh`.
 
 ## Release packages (built by `.github/workflows/release.yml`)
 
@@ -27,6 +27,12 @@ Tag `vX.Y.Z` (it must equal `version` in `Cargo.toml`) and push the tag. CI buil
   embeds the icon, a DPI-aware manifest and version info (`crates/ui/build.rs`). Unsigned for now;
   signing options for open source projects (for example SignPath Foundation) are listed in
   `docs/ROADMAP.md`.
+- **macOS** (`macos/build-app.sh`, `macos/Info.plist`): one universal binary (arm64 + x86_64,
+  `lipo`), wrapped in `Sennit.app` and a `.dmg`. Signed ad hoc only (no Developer ID, not
+  notarized), so users allow it once in System Settings -> Privacy & Security. CI's macOS test job
+  packages a debug build on every push to catch breakage before a release. The app takes `PATH` from
+  the user's login shell at startup (`crates/ui/src/login_path.rs`), since apps started from Finder
+  do not get it and would not find the vendor CLIs.
 - **Checksums and provenance**: `SHA256SUMS` is attached, and every asset gets a GitHub build-provenance
   attestation.
 
