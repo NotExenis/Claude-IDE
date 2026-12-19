@@ -77,7 +77,9 @@ review screen shows each one in plain words with its risk level.
 
 There is **no** permission for the network, running programs, or files outside the open
 folder: the sandbox does not offer them. Local folders only (not remote ones) for the
-`workspace.*` permissions.
+`workspace.*` permissions. `workspace.write` never writes into places other tools run code
+from: any path with a `.git`, `.hg`, `.svn`, `.husky`, `.githooks`, `.claude`, `.cursor`,
+`.codex`, `.vscode`, `.idea`, `.envrc` or `.gitmodules` part is refused.
 
 ## Contribution formats
 

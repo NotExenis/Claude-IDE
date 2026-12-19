@@ -177,6 +177,14 @@ fn select_files(dir: &Path, manifest: &Manifest) -> Result<Vec<FileEntry>, Vec<S
             ));
             continue;
         }
+        // The same limit `collect_files` applies when the installed copy is checked again,
+        // or the extension would install and then always count as modified.
+        if rel.matches('/').count() > MAX_DEPTH {
+            errors.push(format!(
+                "{rel}: folders nested deeper than {MAX_DEPTH} levels"
+            ));
+            continue;
+        }
         let name = rel.rsplit('/').next().unwrap_or(&rel);
         let Ok(meta) = std::fs::symlink_metadata(dir.join(&rel)) else {
             continue; // reported by the checks that need the file
@@ -532,6 +540,38 @@ permissions = ["completions"]
         let empty = tmp("empty");
         assert!(inspect_dir(&empty).errors[0].contains("no extension.toml"));
         let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn referenced_files_too_deep_to_verify_later_are_refused() {
+        let d = good_extension("deep");
+        let ok = "a/b/c/d/e/f/t.json";
+        let deep = "a/b/c/d/e/f/g/t.json";
+        for rel in [ok, deep] {
+            let p = d.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::copy(d.join("themes/demo.json"), &p).unwrap();
+        }
+        let with = |rel: &str| {
+            fs::write(
+                d.join("extension.toml"),
+                MANIFEST.replace("themes/demo.json", rel),
+            )
+            .unwrap();
+            inspect_dir(&d)
+        };
+        let r = with(ok);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        // What installs must verify afterwards: the same files hash the same way again.
+        let root = tmp("deep-root");
+        let inst = crate::install::install(&r.package.unwrap(), &root, None).unwrap();
+        assert_eq!(inst.integrity, crate::install::Integrity::Ok);
+        assert!(with(deep)
+            .errors
+            .iter()
+            .any(|e| e.contains("nested deeper")));
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

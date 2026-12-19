@@ -487,7 +487,7 @@ fn define_host(linker: &mut Linker<Host>) -> Result<(), wasmi::errors::LinkerErr
             let Some(data) = read_guest(&mut c, dp, dl, MAX_WRITE) else {
                 return -3;
             };
-            if c.data().ctx.workspace_root.is_none() || safe_relative(&rel).is_none() {
+            if c.data().ctx.workspace_root.is_none() || safe_write_path(&rel).is_none() {
                 return -1;
             }
             let h = c.data_mut();
@@ -508,6 +508,35 @@ fn safe_relative(rel: &str) -> Option<PathBuf> {
         && !rel.contains('\0')
         && p.components().all(|c| matches!(c, Component::Normal(_)));
     ok.then(|| p.to_path_buf())
+}
+
+/// Folders and files inside a workspace that tools run as code (git hooks, agent and editor
+/// settings with commands): a write there would let an extension run native code later.
+const PROTECTED: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".husky",
+    ".githooks",
+    ".claude",
+    ".cursor",
+    ".codex",
+    ".vscode",
+    ".idea",
+    ".envrc",
+    ".gitmodules",
+];
+
+/// A path an extension may write: inside the workspace and outside every `PROTECTED` name.
+fn safe_write_path(rel: &str) -> Option<PathBuf> {
+    let p = safe_relative(rel)?;
+    let protected = p.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_lowercase();
+        // Windows ignores trailing dots and spaces in names (`.git.` is `.git`).
+        let name = name.trim_end_matches(['.', ' ']);
+        PROTECTED.contains(&name)
+    });
+    (!protected).then_some(p)
 }
 
 /// Reads a file under `root`: error codes are -1 not allowed, -2 not found, -3 too big.
@@ -535,8 +564,11 @@ pub fn apply_writes(root: &Path, writes: &[FileWrite]) -> Vec<String> {
         return vec!["the workspace folder is not available".into()];
     };
     for w in writes.iter().take(MAX_WRITES) {
-        let Some(rel) = safe_relative(&w.path) else {
-            problems.push(format!("{}: not a path inside the folder", w.path));
+        let Some(rel) = safe_write_path(&w.path) else {
+            problems.push(format!(
+                "{}: not a path inside the folder that extensions may write",
+                w.path
+            ));
             continue;
         };
         if w.data.len() > MAX_WRITE {
@@ -782,6 +814,26 @@ mod tests {
             ],
         );
         assert_eq!(std::fs::read_to_string(d.join("new/b.txt")).unwrap(), "ok");
+        // Places tools run code from are never written.
+        for p in [
+            ".git/hooks/pre-commit",
+            "sub/.GIT/config",
+            ".claude/settings.json",
+            ".git./x",
+        ] {
+            let problems = apply_writes(
+                &d,
+                &[FileWrite {
+                    path: p.into(),
+                    data: b"evil".to_vec(),
+                }],
+            );
+            assert_eq!(problems.len(), 1, "{p}");
+            assert!(!d.join(p).exists(), "{p}");
+        }
+        assert!(
+            safe_write_path(".gitignore").is_some() && safe_write_path("a/.github/x").is_some()
+        );
         assert!(!outside.join("pwned.txt").exists() && !d.join("../up.txt").exists());
         assert_eq!(problems.len(), 2, "{problems:?}");
         let _ = std::fs::remove_dir_all(&d);
