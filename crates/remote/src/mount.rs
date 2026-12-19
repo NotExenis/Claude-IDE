@@ -185,7 +185,8 @@ pub fn unmount(mount_point: &Path) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    for args in [&["-f"][..], &[][..]] {
+    // A normal unmount first; forced only if the folder is busy.
+    for args in [&[][..], &["-f"][..]] {
         let ok = std::process::Command::new("umount")
             .args(args)
             .arg(mount_point)

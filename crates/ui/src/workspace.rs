@@ -218,7 +218,11 @@ pub async fn save_file(path: &Path, text: &str) -> io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.claude-ide-tmp"));
-    tokio::fs::write(&tmp, text).await?;
+    if let Err(e) = tokio::fs::write(&tmp, text).await {
+        // A half-written temp file (a full disk) must not be left next to the file.
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
     if let Ok(meta) = tokio::fs::metadata(&target).await {
         let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
     }

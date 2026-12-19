@@ -11,7 +11,6 @@ use gpui_kit::component::Size;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use store::Role;
 
 impl Workbench {
     pub(crate) fn view_chat(
@@ -401,7 +400,7 @@ impl Workbench {
 
     /// Offered when the last message has no reply: re-run it on another account.
     fn retry_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.run.is_some() || self.messages.last()?.role != Role::User {
+        if self.run.is_some() || super::chat::unanswered(&self.messages).is_none() {
             return None;
         }
         let theme = cx.theme().clone();
@@ -505,7 +504,7 @@ impl Workbench {
             .display()
             .to_string();
         use super::change_preview::{ChangeKind, ChangePreview};
-        let kind = match (c.reverted, c.original.is_none()) {
+        let kind = match (c.reverted, c.created) {
             (true, _) => ChangeKind::Reverted,
             (false, true) => ChangeKind::New,
             _ => ChangeKind::Edited,
@@ -604,7 +603,7 @@ impl Workbench {
                 .unwrap_or(&c.path)
                 .display()
                 .to_string();
-            let tag = match (c.reverted, c.original.is_none()) {
+            let tag = match (c.reverted, c.created) {
                 (true, _) => " (reverted)",
                 (false, true) => " (new)",
                 _ => "",

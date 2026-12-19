@@ -17,8 +17,11 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileChange {
     pub path: PathBuf,
-    /// File content before the change; `None` if the agent created the file.
+    /// File content before the change, when the CLI reported it.
     pub original: Option<String>,
+    /// The CLI said the agent created the file (so undoing the change removes it). A missing
+    /// `original` alone never means that: the file may exist and the CLI just did not say.
+    pub created: bool,
     /// Unified-diff style lines, each prefixed with ' ', '+' or '-'.
     pub diff: Vec<String>,
     /// The same change split into its separate hunks (empty when the CLI gave no patch).

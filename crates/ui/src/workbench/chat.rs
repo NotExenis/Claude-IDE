@@ -253,10 +253,10 @@ impl Workbench {
         let (Some(chat_id), None, false) = (self.current, &self.run, self.mounting) else {
             return;
         };
-        let Some(last) = self.messages.last().filter(|m| m.role == Role::User) else {
+        let Some(at) = unanswered(&self.messages) else {
             return;
         };
-        let text = last.content.clone();
+        let text = self.messages[at].content.clone();
         let Some(row) = self
             .accounts
             .iter()
@@ -270,7 +270,7 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let prior: Vec<ChatMessage> = self.messages[..self.messages.len() - 1].to_vec();
+        let prior: Vec<ChatMessage> = self.messages[..at].to_vec();
         self.selected = Some(account.id);
         self.notice.clear();
         self.note_if_switched(chat_id, &prior, &account);
@@ -504,6 +504,14 @@ impl Workbench {
         }
     }
 
+    /// Keeps the text a turn streamed before it failed, marked as cut short.
+    fn save_partial(&mut self, chat_id: i64, account: &Account, buf: &str, cx: &mut Context<Self>) {
+        if !buf.trim().is_empty() {
+            let content = format!("{buf}{CUT_SHORT}");
+            self.save_assistant(chat_id, account, &content, cx);
+        }
+    }
+
     fn save_assistant(
         &mut self,
         chat_id: i64,
@@ -600,6 +608,7 @@ impl Workbench {
                 self.refresh_usage(Some(run.account.id), window, cx);
                 self.save_tools(chat_id, &run.tools);
                 if is_error {
+                    self.save_partial(chat_id, &run.account, &run.buf, cx);
                     self.notice = if text.is_empty() {
                         "The assistant reported an error.".into()
                     } else {
@@ -625,6 +634,7 @@ impl Workbench {
             AgentEvent::Error(e) => {
                 if let Some(run) = self.run.take() {
                     self.save_tools(chat_id, &run.tools);
+                    self.save_partial(chat_id, &run.account, &run.buf, cx);
                 }
                 self.notice = e;
             }
@@ -656,6 +666,7 @@ impl Workbench {
             None => self.changes.push(ChangeRow {
                 path: path.clone(),
                 original: change.original,
+                created: change.created,
                 diff: change.diff,
                 hunks: change.hunks.into_iter().map(|h| (h, false)).collect(),
                 show_diff: false,
@@ -691,6 +702,7 @@ impl Workbench {
             return;
         }
         let remote = self.remote.clone();
+        let undone = h.clone();
         cx.spawn_in(window, async move |this, cx| {
             let p = path.clone();
             let res = bridge::run(async move {
@@ -711,10 +723,13 @@ impl Workbench {
             .and_then(|r| r);
             this.update_in(cx, |this, window, cx| match res {
                 Ok(()) => {
+                    // Found again by path and content: a new turn may have replaced the list
+                    // while the file was being written.
                     if let Some(h) = this
                         .changes
-                        .get_mut(row)
-                        .and_then(|c| c.hunks.get_mut(hunk))
+                        .iter_mut()
+                        .find(|c| c.path == path)
+                        .and_then(|c| c.hunks.iter_mut().find(|(x, done)| !done && *x == undone))
                     {
                         h.1 = true;
                     }
@@ -747,6 +762,14 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if row.original.is_none() && !row.created {
+            self.editor_notice = format!(
+                "The agent's CLI did not report what “{}” held before, so it cannot be put back as a whole. Undo its parts one by one instead.",
+                super::files::file_name(&row.path)
+            );
+            cx.notify();
+            return;
+        }
         let (path, original) = (row.path.clone(), row.original.clone());
         let remote = self.remote.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -761,10 +784,18 @@ impl Workbench {
                     .map_err(|e| e.to_string());
                 }
                 match original {
-                    Some(text) => crate::workspace::save_file(&p, &text).await,
-                    None => tokio::fs::remove_file(&p).await,
+                    Some(text) => crate::workspace::save_file(&p, &text)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    // A file the agent created goes to the trash, so undoing can be undone.
+                    None => tokio::task::spawn_blocking(move || {
+                        trash::delete(&p)
+                            .map_err(|e| format!("could not move it to the trash: {e}"))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r),
                 }
-                .map_err(|e| e.to_string())
             })
             .await
             .and_then(|r| r);
@@ -794,6 +825,23 @@ impl Workbench {
 /// earlier" adds. Every shown message is laid out again on every render, so a long chat
 /// made every click in the app slower.
 pub(crate) const CHAT_WINDOW: usize = 24;
+
+/// Ends a reply that an error cut short (it still counts as unanswered).
+const CUT_SHORT: &str = "\n\n[stopped by an error]";
+
+/// The last user message, if nothing answered it: after it come only tool cards, notes, or
+/// a reply an error cut short.
+pub(crate) fn unanswered(msgs: &[ChatMessage]) -> Option<usize> {
+    let at = msgs.iter().rposition(|m| m.role == Role::User)?;
+    msgs[at + 1..]
+        .iter()
+        .all(|m| match m.role {
+            Role::Tool | Role::Note => true,
+            Role::Assistant => m.content.ends_with(CUT_SHORT),
+            Role::User => false,
+        })
+        .then_some(at)
+}
 
 /// Most files attached to one message.
 const MAX_ATTACHMENTS: usize = 12;
@@ -955,6 +1003,25 @@ mod tests {
             account_id: None,
             account_name: None,
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn a_reply_cut_short_still_counts_as_unanswered() {
+        let cut = format!("half an answer{CUT_SHORT}");
+        assert_eq!(unanswered(&[msg(Role::User, "q")]), Some(0));
+        assert_eq!(
+            unanswered(&[
+                msg(Role::User, "q"),
+                msg(Role::Tool, "Read a"),
+                msg(Role::Assistant, &cut)
+            ]),
+            Some(0)
+        );
+        assert_eq!(
+            unanswered(&[msg(Role::User, "q"), msg(Role::Assistant, "done")]),
+            None
+        );
+        assert_eq!(unanswered(&[]), None);
     }
 
     #[core::prelude::v1::test]

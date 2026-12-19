@@ -112,13 +112,12 @@ impl Workbench {
         let Some(i) = self.tabs.iter().position(|t| t.path == path) else {
             return;
         };
-        let previous = self.tabs[i].disk;
-        if previous == meta {
-            return;
-        }
+        let (previous, seen) = (self.tabs[i].disk, self.tabs[i].disk_seen);
         self.tabs[i].disk = meta;
-        // First sighting only records the state.
-        if previous.is_none() && meta.is_some() {
+        self.tabs[i].disk_seen = true;
+        // The first look only records the state; after it, only a change matters (a file
+        // deleted and then created again counts as a change).
+        if !seen || previous == meta {
             return;
         }
         let dirty = self.tabs[i].dirty;
@@ -131,7 +130,9 @@ impl Workbench {
                 );
                 cx.notify();
             }
-            (None, false) => self.close_tab(i, window, cx),
+            // Files vanish for a moment during a `git checkout` or another editor's save:
+            // close the tab only if the file is still gone a little later.
+            (None, false) => self.close_if_still_missing(path, window, cx),
             (None, true) => {
                 self.editor_notice = format!(
                     "“{}” was deleted on disk. Saving will create it again.",
@@ -140,6 +141,33 @@ impl Workbench {
                 cx.notify();
             }
         }
+    }
+
+    fn close_if_still_missing(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let p = path.clone();
+            let gone = bridge::run(async move { !tokio::fs::try_exists(&p).await.unwrap_or(true) })
+                .await
+                .unwrap_or(false);
+            if !gone {
+                return; // back again: the next poll reloads it if it changed
+            }
+            this.update_in(cx, |this, window, cx| {
+                if let Some(i) = this.tabs.iter().position(|t| t.path == path && !t.dirty) {
+                    this.close_tab(i, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Re-reads a clean tab's file and replaces the text only if it differs (so saving from

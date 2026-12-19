@@ -21,6 +21,27 @@ pub(crate) fn validate_name(name: &str) -> Result<(), &'static str> {
     }
 }
 
+/// Whether a file or folder named exactly like `dest` already exists. On a case-insensitive
+/// filesystem `try_exists("README.md")` is true when only `readme.md` is there, which would
+/// make renaming a file to another case impossible, so the folder listing decides.
+pub(crate) async fn name_taken(dest: &Path) -> bool {
+    if !tokio::fs::try_exists(dest).await.unwrap_or(false) {
+        return false;
+    }
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return true;
+    };
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return true;
+    };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        if e.file_name() == name {
+            return true;
+        }
+    }
+    false
+}
+
 /// What is being dragged in the file tree.
 #[derive(Clone)]
 pub(crate) struct DraggedPath {
@@ -109,7 +130,7 @@ impl Workbench {
                         .await
                         .map_err(|e| format!("Could not move: {e}"));
                 }
-                if tokio::fs::try_exists(&t).await.unwrap_or(false) {
+                if name_taken(&t).await {
                     return Err(format!("“{}” already exists there.", file_name(&t)));
                 }
                 tokio::fs::rename(&f, &t)
@@ -284,7 +305,7 @@ impl Workbench {
                                 .await
                                 .map_err(|e| format!("Could not rename: {e}"));
                         }
-                        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+                        if name_taken(&dest).await {
                             return Err(format!("“{}” already exists.", file_name(&dest)));
                         }
                         tokio::fs::rename(&from, &dest)
@@ -333,8 +354,15 @@ impl Workbench {
                         .and_then(|r| r)
                     },
                     move |this, window, cx| {
+                        let removed: Vec<usize> = (0..this.tabs.len())
+                            .filter(|&i| this.tabs[i].path.starts_with(&path))
+                            .collect();
                         this.tabs.retain(|t| !t.path.starts_with(&path));
-                        this.active = this.active.min(this.tabs.len().saturating_sub(1));
+                        this.active = super::files::active_after_removing(
+                            this.active,
+                            &removed,
+                            this.tabs.len(),
+                        );
                         this.tree_selected = None;
                         if let Some(parent) = path.parent() {
                             this.load_dir(parent.to_path_buf(), window, cx);
@@ -458,6 +486,23 @@ mod tests {
         assert!(mv("/w", "/w/src").is_err());
         assert!(mv("/w/a.txt", "/elsewhere").is_err());
         assert!(mv("/other/a.txt", "/w").is_err());
+    }
+
+    #[core::prelude::v1::test]
+    fn only_the_exact_name_counts_as_taken() {
+        let d = std::env::temp_dir().join(format!("fs-ops-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("readme.md"), "x").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(super::name_taken(&d.join("readme.md"))));
+        // Only a case variant exists: free on every filesystem.
+        assert!(!rt.block_on(super::name_taken(&d.join("README.md"))));
+        assert!(!rt.block_on(super::name_taken(&d.join("other.md"))));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[core::prelude::v1::test]

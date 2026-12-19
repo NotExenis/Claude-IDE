@@ -167,8 +167,10 @@ pub struct ToolCard {
 /// A file the agent changed during the latest turn, merged across its edits.
 pub struct ChangeRow {
     pub path: PathBuf,
-    /// Content before the first change; `None` if the agent created the file.
+    /// Content before the first change, when the CLI reported it.
     pub original: Option<String>,
+    /// The agent created the file (undoing the change removes it).
+    pub created: bool,
     pub diff: Vec<String>,
     /// The separate hunks of the changes, each of which can be undone alone.
     pub hunks: Vec<(agents::Hunk, bool)>,
@@ -206,10 +208,15 @@ pub struct Tab {
     pub edit_gen: u64,
     /// A save of this tab is in flight (a second one must wait for it).
     pub saving: bool,
+    /// Ctrl+S was pressed while an automatic save was running: save again when it ends.
+    pub save_after: bool,
     /// Remote files: size+mtime when opened or last saved, to detect outside changes.
     pub stamp: Option<remote::FileStamp>,
     /// Local files: size and modified time last seen on disk, to notice outside changes.
     pub disk: Option<(std::time::SystemTime, u64)>,
+    /// `disk` has been read at least once (until then `None` means "not looked yet", after
+    /// it "the file is missing").
+    pub disk_seen: bool,
     /// Git change markers shown in the gutter, and what they were computed from.
     pub marks: gutter::SharedMarks,
     pub gutter_key: Option<gutter::GutterKey>,

@@ -6,6 +6,14 @@ use gpui_kit::component::input::{EditorState, InputEvent, Position, TabSize};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 
+/// The active tab index after the tabs at `removed` (indices before removal) are closed, with
+/// `len` tabs left: the same tab stays active, or, if it was closed, the one that took its
+/// place (the last tab when it was at the end).
+pub(crate) fn active_after_removing(active: usize, removed: &[usize], len: usize) -> usize {
+    let before = removed.iter().filter(|&&r| r < active).count();
+    (active - before).min(len.saturating_sub(1))
+}
+
 pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -739,8 +747,10 @@ impl Workbench {
             preview,
             edit_gen: 0,
             saving: false,
+            save_after: false,
             stamp,
             disk: None,
+            disk_seen: false,
             lines,
             applied: config,
             marks,
@@ -808,9 +818,7 @@ impl Workbench {
         self.pending_close = None;
         self.editor_notice.clear();
         self.tabs.remove(i);
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
-        }
+        self.active = active_after_removing(self.active, &[i], self.tabs.len());
         cx.notify();
     }
 
@@ -960,6 +968,11 @@ impl Workbench {
             return;
         };
         if tab.saving {
+            // An explicit save must not be lost behind an automatic one (it may trim
+            // whitespace, or overwrite after a conflict): run it when that one is done.
+            if !auto {
+                self.tabs[index].save_after = true;
+            }
             return;
         }
         let (path, editor, saved_gen) = (tab.path.clone(), tab.editor.clone(), tab.edit_gen);
@@ -1008,9 +1021,14 @@ impl Workbench {
             .await
             .map_err(|e| (false, e))
             .and_then(|r| r);
-            this.update(cx, |this, cx| {
-                if let Some(t) = this.tabs.iter_mut().find(|t| t.path == path) {
+            this.update_in(cx, |this, window, cx| {
+                let mut again = None;
+                if let Some(i) = this.tabs.iter().position(|t| t.path == path) {
+                    let t = &mut this.tabs[i];
                     t.saving = false;
+                    if std::mem::take(&mut t.save_after) {
+                        again = Some(i);
+                    }
                 }
                 match res {
                     Ok(new_stamp) => {
@@ -1039,6 +1057,9 @@ impl Workbench {
                         this.flag_if_lost(&e);
                         this.editor_notice = format!("Could not save {}: {e}", file_name(&path))
                     }
+                }
+                if let Some(i) = again {
+                    this.save_tab(i, false, window, cx);
                 }
                 cx.notify();
             })
@@ -1153,5 +1174,19 @@ mod tests {
         assert_eq!(size_limits(WRAP_MAX_LINES + 1), (false, true));
         assert_eq!(size_limits(HUGE_FILE_LINES), (false, true));
         assert_eq!(size_limits(HUGE_FILE_LINES + 1), (false, false));
+    }
+
+    #[core::prelude::v1::test]
+    fn closing_tabs_keeps_the_active_one() {
+        // [A,B,C,D] with C active; closing A leaves [B,C,D] and C is now index 1.
+        assert_eq!(active_after_removing(2, &[0], 3), 1);
+        // Closing a tab after the active one changes nothing.
+        assert_eq!(active_after_removing(1, &[3], 3), 1);
+        // Closing the active tab: the next one takes its place, or the last one.
+        assert_eq!(active_after_removing(1, &[1], 3), 1);
+        assert_eq!(active_after_removing(3, &[3], 3), 2);
+        // Several at once (a deleted folder), on both sides.
+        assert_eq!(active_after_removing(3, &[0, 1, 4], 2), 1);
+        assert_eq!(active_after_removing(0, &[0], 0), 0);
     }
 }

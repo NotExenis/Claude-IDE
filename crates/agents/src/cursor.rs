@@ -258,7 +258,10 @@ fn tool_summary(kind: &str, args: &Value) -> String {
 fn file_change(r: &Value) -> Option<FileChange> {
     let path = r["path"].as_str()?;
     let original = r["beforeFullFileContent"].as_str().map(str::to_owned);
-    let mut diff = diff_lines(r["diffString"].as_str().unwrap_or(""));
+    let diff_text = r["diffString"].as_str().unwrap_or("");
+    // A new file's diff is against /dev/null; a missing "before" alone proves nothing.
+    let created = original.is_none() && diff_text.lines().any(|l| l == "--- /dev/null");
+    let mut diff = diff_lines(diff_text);
     if diff.is_empty() {
         // No hunks (e.g. a created file with no patch): show the content as additions.
         diff = r["afterFullFileContent"]
@@ -272,6 +275,7 @@ fn file_change(r: &Value) -> Option<FileChange> {
     Some(FileChange {
         path: path.into(),
         original,
+        created,
         diff,
         hunks,
     })
@@ -361,7 +365,9 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].original.as_deref(), Some("hello\n"));
         assert_eq!(changes[0].diff, vec!["-hello", "+hello world"]);
+        assert!(!changes[0].created);
         assert_eq!(changes[1].original, None, "created file has no original");
+        assert!(changes[1].created);
         assert_eq!(changes[1].diff, vec!["+second"]);
         // The streamed text equals the final result text.
         match ev.last() {

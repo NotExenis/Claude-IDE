@@ -268,6 +268,7 @@ impl Parser {
         FileChange {
             path: full,
             original: None,
+            created: true,
             diff,
             hunks: Vec::new(),
         }
@@ -430,6 +431,7 @@ mod tests {
         let created = results[3].1.as_ref().expect("created file is a change");
         assert_eq!(created.path, dir.join("notes.txt"));
         assert_eq!(created.original, None);
+        assert!(created.created);
         assert_eq!(created.diff, ["+first", "+second"]);
         // Two agent messages, separated.
         assert_eq!(

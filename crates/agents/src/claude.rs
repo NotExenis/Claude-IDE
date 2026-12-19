@@ -428,6 +428,14 @@ fn tool_summary(name: &str, input: &Value) -> String {
 fn file_change(r: &Value) -> Option<FileChange> {
     let path = r["filePath"].as_str()?;
     let original = r["originalFile"].as_str().map(str::to_owned);
+    let no_patch = r["structuredPatch"].as_array().is_none_or(|a| a.is_empty());
+    // Write says `"type": "create"`; without a type, only an explicit null original and no
+    // patch (a file written from nothing) counts as created.
+    let created = original.is_none()
+        && match r["type"].as_str() {
+            Some(t) => t == "create",
+            None => r["originalFile"].is_null() && no_patch && r["content"].is_string(),
+        };
     let mut diff: Vec<String> = r["structuredPatch"]
         .as_array()
         .into_iter()
@@ -435,7 +443,7 @@ fn file_change(r: &Value) -> Option<FileChange> {
         .flat_map(|h| h["lines"].as_array().into_iter().flatten())
         .filter_map(|l| l.as_str().map(str::to_owned))
         .collect();
-    if diff.is_empty() && original.is_none() {
+    if diff.is_empty() && created {
         // A newly created file has no patch: show its content as all additions.
         diff = r["content"]
             .as_str()
@@ -458,7 +466,7 @@ fn file_change(r: &Value) -> Option<FileChange> {
         })
         .filter(|h| !h.lines.is_empty())
         .collect();
-    if hunks.is_empty() && original.is_none() && !diff.is_empty() {
+    if hunks.is_empty() && created && !diff.is_empty() {
         hunks.push(Hunk {
             lines: diff.clone(),
         });
@@ -466,6 +474,7 @@ fn file_change(r: &Value) -> Option<FileChange> {
     Some(FileChange {
         path: path.into(),
         original,
+        created,
         diff,
         hunks,
     })
@@ -538,9 +547,35 @@ mod tests {
         assert_eq!(edit.original.as_deref(), Some("hello world\n"));
         assert!(edit.diff.iter().any(|l| l == "-hello world"));
         assert!(edit.diff.iter().any(|l| l == "+hello rust"));
+        assert!(!edit.created);
         let write = changes[1];
         assert_eq!(write.original, None, "created file has no original");
+        assert!(write.created);
         assert_eq!(write.diff, vec!["+new".to_string()]);
+    }
+
+    #[test]
+    fn only_a_reported_creation_counts_as_created() {
+        let result = |payload: &str| {
+            let line = format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t"}}]}},"tool_use_result":{payload}}}"#
+            );
+            match parse_line(&line).pop() {
+                Some(AgentEvent::ToolResult {
+                    change: Some(c), ..
+                }) => c,
+                e => panic!("{e:?}"),
+            }
+        };
+        // An overwrite that does not report the old content must never be undone by deleting.
+        let c = result(
+            r#"{"type":"update","filePath":"/w/a","content":"x","structuredPatch":[{"lines":["-a","+x"]}]}"#,
+        );
+        assert!(!c.created && c.original.is_none());
+        let c = result(r#"{"filePath":"/w/a","structuredPatch":[{"lines":["-a","+b"]}]}"#);
+        assert!(!c.created);
+        let c = result(r#"{"type":"create","filePath":"/w/n","content":"hi"}"#);
+        assert!(c.created && c.diff == ["+hi"]);
     }
 
     #[test]
