@@ -45,8 +45,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --workspace --all-targets
+      # Failing tests are also reported as annotations, readable on the run page without logs.
       - name: Test
-        run: cargo test --workspace --no-fail-fast
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee test-output.txt || {
+            python3 scripts/test-annotations.py < test-output.txt
+            exit 1
+          }
 
   extension-sdk:
     name: extension SDK builds to WebAssembly
