@@ -361,7 +361,10 @@ mod tests {
 
         // A listed id is not offered twice, and invalid text is not offered at all.
         let opus = entries(Provider::Claude, &[], "opus");
-        assert_eq!(opus.iter().filter(|e| e.pick.is_some()).count(), 1);
+        assert!(opus
+            .iter()
+            .any(|e| e.pick.as_deref() == Some("claude-opus-4-6")));
+        assert!(!opus.iter().any(|e| e.label.starts_with("Use ")));
         assert!(entries(Provider::Claude, &[], "--help").is_empty());
     }
 
