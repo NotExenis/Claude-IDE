@@ -112,6 +112,72 @@ fn command_prefix(command: &str) -> Option<String> {
     if program.starts_with('-') || program.contains(['"', '\'']) {
         return None;
     }
+    // Programs that run another command (or code) given as their arguments: a rule for them
+    // would allow anything, including removals hidden inside quotes (`bash -c 'rm …'`).
+    const WRAPPERS: &[&str] = &[
+        "sudo",
+        "doas",
+        "su",
+        "env",
+        "xargs",
+        "eval",
+        "exec",
+        "command",
+        "builtin",
+        "nohup",
+        "nice",
+        "ionice",
+        "timeout",
+        "time",
+        "watch",
+        "stdbuf",
+        "chroot",
+        "setsid",
+        "flock",
+        "strace",
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "npx",
+        "pnpx",
+        "bunx",
+        "uvx",
+        "pipx",
+        "python",
+        "python3",
+        "node",
+        "deno",
+        "bun",
+        "perl",
+        "ruby",
+        "php",
+        "lua",
+        "osascript",
+        "ssh",
+        "busybox",
+        "find",
+        "awk",
+        "gawk",
+        "parallel",
+        "script",
+    ];
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_lowercase();
+    let base = base.trim_end_matches(".exe");
+    if WRAPPERS.contains(&base) || base.starts_with("python") {
+        return None;
+    }
     const SUBCOMMAND_TOOLS: &[&str] = &[
         "git",
         "cargo",
@@ -368,6 +434,26 @@ mod tests {
         assert!(bash("cd x && rm y").lasting_rules().is_empty());
         assert!(bash("ls && echo $(whoami)").lasting_rules().is_empty());
         assert!(bash("ls > out.txt").lasting_rules().is_empty());
+    }
+
+    #[test]
+    fn commands_that_run_other_commands_get_no_lasting_rule() {
+        for c in [
+            "sudo apt update",
+            "bash -c 'echo hi'",
+            "sh -c 'rm -rf x'",
+            "/usr/bin/env FOO=1 ls",
+            "xargs echo",
+            "npx prettier .",
+            "python3 -c 'print(1)'",
+            "python3.12 x.py",
+            "timeout 5 ls",
+            "cd app && sudo ls",
+        ] {
+            assert!(bash(c).lasting_rules().is_empty(), "{c}");
+            assert_eq!(bash(c).lasting_rule(), None, "{c}");
+        }
+        assert_eq!(bash("make test").lasting_rules(), ["Bash(make:*)"]);
     }
 
     #[test]
