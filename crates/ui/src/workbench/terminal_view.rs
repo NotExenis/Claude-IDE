@@ -58,18 +58,18 @@ pub(crate) struct TermSearch {
 
 /// Every case-insensitive, non-overlapping occurrence of `query` in `lines` (at most 1000).
 fn find_matches(lines: &[String], query: &str) -> Vec<TermMatch> {
-    let q = query.to_lowercase();
     let mut out = Vec::new();
-    if q.is_empty() {
+    if query.is_empty() {
         return out;
     }
     for (line, text) in lines.iter().enumerate() {
-        let lower = text.to_lowercase();
-        for (byte, _) in lower.match_indices(&q) {
+        // Ranges in the original text: lowercasing can change how many characters a line
+        // has, so columns are never counted on a lowercased copy.
+        for range in crate::workspace::match_ranges(text, query) {
             out.push(TermMatch {
                 line,
-                col: lower[..byte].chars().count(),
-                len: q.chars().count(),
+                col: text[..range.start].chars().count(),
+                len: text[range].chars().count(),
             });
             if out.len() >= 1000 {
                 return out;
@@ -114,6 +114,23 @@ impl TerminalPane {
 }
 
 // ---- pure helpers (tested below) ----
+
+/// What a paste sends to the program. Line ends become Enter (`\r`). Escape characters are
+/// removed: pasted text must never be able to end a bracketed paste early (`ESC[201~`) and
+/// have the rest run as typed commands, nor send other control sequences.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let clean: String = text
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|c| *c != '\x1b' && *c != '\u{9b}')
+        .collect();
+    if bracketed {
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+    } else {
+        clean.into_bytes()
+    }
+}
 
 /// A run of cells sharing one look.
 #[derive(Debug, Clone, PartialEq)]
@@ -727,13 +744,9 @@ impl Workbench {
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        let text = text.replace("\r\n", "\r").replace('\n', "\r");
                         p.term.scroll_to_bottom();
-                        if p.term.modes().bracketed_paste {
-                            p.term.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
-                        } else {
-                            p.term.write(text.as_bytes());
-                        }
+                        p.term
+                            .write(&paste_bytes(&text, p.term.modes().bracketed_paste));
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -1465,6 +1478,22 @@ fn pane_layers(p: &TerminalPane, look: &Look, focused: bool, theme: &Theme) -> V
 mod tests {
     use super::*;
     use terminal::Cell;
+
+    #[core::prelude::v1::test]
+    fn pasted_text_cannot_end_a_bracketed_paste() {
+        let evil = "ls\x1b[201~\nrm -rf ~\n";
+        let sent = String::from_utf8(paste_bytes(evil, true)).unwrap();
+        assert_eq!(sent, "\x1b[200~ls[201~\rrm -rf ~\r\x1b[201~");
+        assert_eq!(sent.matches("\x1b[201~").count(), 1);
+        assert_eq!(paste_bytes("a\r\nb", false), b"a\rb");
+    }
+
+    #[core::prelude::v1::test]
+    fn search_columns_follow_the_original_text() {
+        // `İ` lowercases to two characters; the match after it must keep its real column.
+        let m = find_matches(&["İx error".to_string()], "ERROR");
+        assert_eq!((m[0].col, m[0].len), (3, 5));
+    }
 
     #[core::prelude::v1::test]
     fn split_side_is_the_half_under_the_pointer() {

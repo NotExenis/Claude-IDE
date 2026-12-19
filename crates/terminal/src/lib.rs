@@ -150,12 +150,14 @@ pub struct SpawnOptions {
     pub scrollback: Option<usize>,
 }
 
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+/// Bytes for the program. A dedicated thread writes them, so a program that is not reading
+/// its input never blocks the caller (the UI thread, or the reader thread answering queries).
+type InputSender = std::sync::mpsc::Sender<Vec<u8>>;
 
 /// Answers the terminal queries programs expect a real terminal to answer
 /// (without these, shells such as fish stall at startup waiting for a reply).
 struct Replies {
-    writer: SharedWriter,
+    input: InputSender,
 }
 
 impl vt100::Callbacks for Replies {
@@ -181,10 +183,7 @@ impl vt100::Callbacks for Replies {
             _ => None,
         };
         if let Some(reply) = reply {
-            if let Ok(mut w) = self.writer.lock() {
-                let _ = w.write_all(reply.as_bytes());
-                let _ = w.flush();
-            }
+            let _ = self.input.send(reply.into_bytes());
         }
     }
 }
@@ -200,7 +199,7 @@ fn default_shell() -> Vec<String> {
 
 pub struct Terminal {
     parser: Arc<Mutex<vt100::Parser<Replies>>>,
-    writer: SharedWriter,
+    input: InputSender,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     exited: Arc<AtomicBool>,
@@ -241,15 +240,28 @@ impl Terminal {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer: SharedWriter = Arc::new(Mutex::new(
-            pair.master.take_writer().map_err(io::Error::other)?,
-        ));
+        let mut writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
+        // Ends when the terminal (and with it every sender) is dropped, or the program is gone.
+        std::thread::Builder::new()
+            .name("terminal-writer".into())
+            .spawn(move || {
+                for bytes in queued {
+                    if writer
+                        .write_all(&bytes)
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz(opts.rows),
             nz(opts.cols),
             opts.scrollback.unwrap_or(SCROLLBACK_LINES),
             Replies {
-                writer: writer.clone(),
+                input: input.clone(),
             },
         )));
         let exited = Arc::new(AtomicBool::new(false));
@@ -277,18 +289,19 @@ impl Terminal {
 
         Ok(Terminal {
             parser,
-            writer,
+            input,
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             exited,
         })
     }
 
-    /// Sends bytes (keystrokes, pasted text) to the program.
+    /// Sends bytes (keystrokes, pasted text) to the program. Never blocks: the bytes are
+    /// queued and written in order by the writer thread.
     pub fn write(&self, bytes: &[u8]) {
-        let mut w = lock(&self.writer);
-        let _ = w.write_all(bytes);
-        let _ = w.flush();
+        if !bytes.is_empty() {
+            let _ = self.input.send(bytes.to_vec());
+        }
     }
 
     pub fn resize(&self, rows: u16, cols: u16) {
@@ -544,6 +557,16 @@ mod tests {
             compact.contains("033[?62;22c"),
             "device attributes: {text:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_to_a_program_that_does_not_read_never_blocks() {
+        let t = run(&["sleep", "5"]);
+        let start = Instant::now();
+        t.write(&vec![b'x'; 4 * 1024 * 1024]);
+        t.write(b"more");
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(unix)]
