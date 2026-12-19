@@ -15,4 +15,6 @@ if not blocks:
 for name, body in blocks[:10]:
     lines = [l for l in body.strip().splitlines() if l.strip()][:12]
     message = "\n".join(lines).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
-    print(f"::error title=failed: {name}::{message}")
+    # Property values must also escape ':' and ',' (test names contain "::").
+    title = f"failed: {name}".replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
+    print(f"::error title={title}::{message}")

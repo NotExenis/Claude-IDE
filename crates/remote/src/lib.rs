@@ -514,7 +514,8 @@ Host *.internal !bad\n  User y\n";
         if Command::new("ssh").arg("-V").output().await.is_err() {
             return;
         }
-        let dir = std::env::temp_dir().join("claude-ide-remote-test-disc");
+        // Through control_dir: macOS temp folders are too long for a socket path.
+        let dir = control_dir(&std::env::temp_dir().join("claude-ide-remote-test-disc"));
         let _ = std::fs::create_dir_all(&dir);
         let t = Target::parse("nobody@127.0.0.1:1").unwrap();
         assert!(!is_connected(&t, &dir).await);

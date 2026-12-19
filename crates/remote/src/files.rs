@@ -291,8 +291,8 @@ impl Session {
 if find -L . -mindepth 1 -maxdepth 1 -printf '' 2>/dev/null; then
   find -L . -mindepth 1 -maxdepth 1 -printf '%y %f\0'
 else
-  ls -1Ap | while IFS= read -r l; do
-    case "$l" in */) printf 'd %s\0' "${{l%/}}";; *) printf 'f %s\0' "$l";; esac
+  ls -1A | while IFS= read -r l; do
+    if [ -d "$l" ]; then printf 'd %s\0' "$l"; else printf 'f %s\0' "$l"; fi
   done
 fi"#,
             p = path_expr(path)
