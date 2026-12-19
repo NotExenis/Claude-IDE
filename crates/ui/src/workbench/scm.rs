@@ -357,23 +357,20 @@ impl Workbench {
         };
         cx.spawn_in(window, async move |this, cx| {
             let r = rel.clone();
-            let text = bridge::run(async move {
-                tokio::task::spawn_blocking(move || git::diff(&root, &r, staged, untracked))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r)
+            let (text, parts) = bridge::run(async move {
+                tokio::task::spawn_blocking(move || {
+                    git::diff_with_hunks(&root, &r, staged, untracked)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
             })
             .await
             .and_then(|r| r)
-            .unwrap_or_else(|e| e);
+            .unwrap_or_else(|e| (e, (String::new(), Vec::new())));
             this.update(cx, |this, cx| {
-                // A new (untracked) file has no hunks to pick from.
-                let (header, hunks) = if untracked {
-                    (String::new(), Vec::new())
-                } else {
-                    git::split_diff(&text)
-                };
-                this.scm_diff = Some(ScmDiff::new(rel, staged, text, (header, hunks), false, cx));
+                // Untracked files and diffs too long to show whole have no hunks to pick from.
+                this.scm_diff = Some(ScmDiff::new(rel, staged, text, parts, false, cx));
                 cx.notify();
             })
             .ok();

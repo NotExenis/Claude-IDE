@@ -828,6 +828,34 @@ fn a_single_hunk_can_be_staged_and_unstaged() {
     cleanup(&[&d]);
 }
 
+#[test]
+fn staged_hunks_keep_trailing_spaces_and_crlf_exactly() {
+    let Some(d) = repo("hunk-exact") else { return };
+    let original = "a\r\nb\r\nlast  \r\n";
+    commit_file(&d, "f.txt", original, "init");
+    // The last line keeps its trailing spaces; the CRLF stays.
+    let edited = "a\r\nb\r\nlast changed  \r\n";
+    std::fs::write(d.join("f.txt"), edited).unwrap();
+    let (_, (header, hunks)) = diff_with_hunks(&d, "f.txt", false, false).unwrap();
+    assert_eq!(hunks.len(), 1);
+    apply_to_index(&d, &hunk_patch(&header, &hunks[0]), false).unwrap();
+    let staged = run_raw(&d, &["show", ":f.txt"]).unwrap();
+    assert_eq!(staged, edited, "the index gets exactly what is on disk");
+    cleanup(&[&d]);
+}
+
+#[test]
+fn diffs_too_long_to_show_offer_no_hunks() {
+    let Some(d) = repo("hunk-long") else { return };
+    let original: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+    commit_file(&d, "big.txt", &original, "init");
+    std::fs::write(d.join("big.txt"), original.replace("line ", "LINE ")).unwrap();
+    let (shown, (_, hunks)) = diff_with_hunks(&d, "big.txt", false, false).unwrap();
+    assert!(shown.ends_with("(diff cut off)"));
+    assert!(hunks.is_empty());
+    cleanup(&[&d]);
+}
+
 #[core::prelude::v1::test]
 fn viewer_patch_turns_new_files_and_commits_into_patches() {
     let new = viewer_patch("New file src/a.rs\n+one\n+two\n", "src/a.rs");

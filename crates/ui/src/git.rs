@@ -204,6 +204,11 @@ fn parse_branch(head: &str, st: &mut GitStatus) {
 /// Runs git for an operation: output on success, git's own error text on failure. It never
 /// waits for a password or a host-key question: those come back as errors (`needs_login`).
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_raw(dir, args).map(|out| out.trim().to_string())
+}
+
+/// `run`, with stdout exactly as git wrote it (diffs: trailing whitespace is content).
+fn run_raw(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     agents::quiet_std(&mut cmd)
         .arg("-C")
@@ -223,7 +228,7 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("could not run git: {e}"))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         // Some commands (merge) explain a failure on stdout.
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -489,8 +494,11 @@ pub fn pull_checked(root: &Path) -> Result<String, GitFailure> {
 
 // ---- diffs and commit messages -------------------------------------------------------
 
+/// Diffs longer than this are shown cut off (and offer no single hunks).
+const DIFF_SHOW_MAX: usize = 200_000;
+
 fn cut_diff(text: String) -> String {
-    const MAX: usize = 200_000;
+    const MAX: usize = DIFF_SHOW_MAX;
     if text.len() <= MAX {
         return text;
     }
@@ -503,7 +511,29 @@ fn cut_diff(text: String) -> String {
 
 /// The diff of one path as text, cut off at about 200 KB.
 pub fn diff(root: &Path, rel: &str, staged: bool, untracked: bool) -> Result<String, String> {
-    let text = if untracked {
+    raw_diff(root, rel, staged, untracked).map(|t| cut_diff(t.trim_end().to_string()))
+}
+
+/// `diff` for showing, plus the file header and hunks that can be staged one by one. The
+/// hunks come from git's exact output (never trimmed or cut), and there are none when the
+/// diff is too long to show whole or the file is untracked.
+pub fn diff_with_hunks(
+    root: &Path,
+    rel: &str,
+    staged: bool,
+    untracked: bool,
+) -> Result<(String, (String, Vec<DiffHunk>)), String> {
+    let raw = raw_diff(root, rel, staged, untracked)?;
+    let parts = if untracked || raw.len() > DIFF_SHOW_MAX {
+        (String::new(), Vec::new())
+    } else {
+        split_diff(&raw)
+    };
+    Ok((cut_diff(raw.trim_end().to_string()), parts))
+}
+
+fn raw_diff(root: &Path, rel: &str, staged: bool, untracked: bool) -> Result<String, String> {
+    Ok(if untracked {
         let body = std::fs::read(root.join(rel.trim_end_matches('/')))
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .map_err(|_| "This is a new folder or an unreadable file.".to_string())?;
@@ -511,11 +541,10 @@ pub fn diff(root: &Path, rel: &str, staged: bool, untracked: bool) -> Result<Str
         t.extend(body.lines().map(|l| format!("+{l}\n")));
         t
     } else if staged {
-        run(root, &["diff", "--cached", "--no-color", "--", rel])?
+        run_raw(root, &["diff", "--cached", "--no-color", "--", rel])?
     } else {
-        run(root, &["diff", "--no-color", "--", rel])?
-    };
-    Ok(cut_diff(text))
+        run_raw(root, &["diff", "--no-color", "--", rel])?
+    })
 }
 
 /// Most diff text sent when asking for a commit message.
@@ -1077,7 +1106,9 @@ pub struct DiffHunk {
 pub fn split_diff(diff: &str) -> (String, Vec<DiffHunk>) {
     let mut header = String::new();
     let mut hunks: Vec<DiffHunk> = Vec::new();
-    for line in diff.lines() {
+    // Split on `\n` only: a `\r` at the end of a line is part of a CRLF file's content.
+    let body = diff.strip_suffix('\n').unwrap_or(diff);
+    for line in body.split('\n').filter(|_| !body.is_empty()) {
         if line.starts_with("@@") {
             hunks.push(DiffHunk {
                 header: line.to_string(),
@@ -1166,7 +1197,14 @@ pub fn apply_to_index(root: &Path, patch: &str, reverse: bool) -> Result<String,
     agents::quiet_std(&mut cmd)
         .arg("-C")
         .arg(root)
-        .args(["apply", "--cached", "--recount", "--unidiff-zero"])
+        // `nowarn`: stage the lines exactly, whatever `apply.whitespace` the user configured.
+        .args([
+            "apply",
+            "--cached",
+            "--recount",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+        ])
         .args(reverse.then_some("--reverse"))
         .arg("-")
         .stdin(std::process::Stdio::piped())
