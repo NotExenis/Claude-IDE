@@ -66,12 +66,7 @@ fn parse_logged_in(text: &str) -> bool {
     t.contains("logged in") && !t.contains("not logged in")
 }
 
-/// A model the signed-in account can use.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Model {
-    pub id: String,
-    pub label: String,
-}
+pub use crate::models::Model;
 
 /// Lists the models available to the signed-in account (`cursor-agent --list-models`).
 pub async fn list_models() -> Result<Vec<Model>, Error> {
@@ -131,7 +126,11 @@ impl AgentBackend for CursorBackend {
         if req.allow_edits && req.allow_shell {
             cmd.arg("--force");
         }
-        if let Some(model) = &req.model {
+        if let Some(model) = req
+            .model
+            .as_deref()
+            .filter(|m| crate::models::is_valid_id(m))
+        {
             cmd.args(["--model", model]);
         }
         if let Some(id) = &req.resume {

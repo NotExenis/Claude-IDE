@@ -31,7 +31,8 @@ history** across all of them, switching explicitly whenever you like.
   mouse support), an extensive settings page, and keyboard shortcuts you can change there.
 - **AI chat**: streaming replies, tool-call cards, diffs and one-click revert of what the
   agent changed, usage meters, retry on another account, and an account switch that replays a
-  condensed transcript so the new account has the context. A command allow-list controls what
+  condensed transcript so the new account has the context. Pick the model for each provider,
+  and the effort level for Claude and OpenAI, right in the composer. A command allow-list controls what
   the agent may run. MCP servers (command or HTTP) added in Settings are offered to Claude on
   every account.
 - **Skills**: a built-in library of short, practical skills (languages, code review, tests,

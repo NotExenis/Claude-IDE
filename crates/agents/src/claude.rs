@@ -248,6 +248,20 @@ pub async fn complete(dir: &Path, prompt: String) -> Result<String, Error> {
     }
 }
 
+/// `--model` and `--effort` for the chosen model and effort; values that are not valid ids
+/// are left out so the CLI uses its default.
+fn model_args(req: &RunRequest) -> Vec<String> {
+    let valid = |v: &Option<String>| v.clone().filter(|v| crate::models::is_valid_id(v));
+    let mut a = Vec::new();
+    if let Some(m) = valid(&req.model) {
+        a.push(format!("--model={m}"));
+    }
+    if let Some(e) = valid(&req.effort) {
+        a.push(format!("--effort={e}"));
+    }
+    a
+}
+
 /// Runs prompts through `claude -p` with stream-json output.
 pub struct ClaudeBackend;
 
@@ -267,6 +281,7 @@ impl AgentBackend for ClaudeBackend {
         if let Some(id) = &req.resume {
             cmd.args(["--resume", id]);
         }
+        cmd.args(model_args(&req));
         // `=` form: text that starts with a dash is still taken as the value.
         cmd.arg(format!(
             "--append-system-prompt={}",
@@ -482,8 +497,34 @@ fn file_change(r: &Value) -> Option<FileChange> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_line, parse_logged_in, parse_usage_text, system_prompt, UsageReport};
-    use crate::event::AgentEvent;
+    use super::{
+        model_args, parse_line, parse_logged_in, parse_usage_text, system_prompt, UsageReport,
+    };
+    use crate::event::{AgentEvent, RunRequest};
+
+    #[test]
+    fn model_and_effort_flags() {
+        let req = |model: Option<&str>, effort: Option<&str>| RunRequest {
+            config_dir: "/acc".into(),
+            prompt: "hi".into(),
+            resume: None,
+            cwd: None,
+            allow_edits: false,
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            allowed_tools: Vec::new(),
+            approved_removals: Vec::new(),
+            allow_shell: false,
+            instructions: String::new(),
+            mcp_config: None,
+        };
+        assert!(model_args(&req(None, None)).is_empty());
+        assert_eq!(
+            model_args(&req(Some("opus"), Some("xhigh"))),
+            ["--model=opus", "--effort=xhigh"]
+        );
+        assert!(model_args(&req(Some("-p"), Some("a b"))).is_empty());
+    }
 
     #[test]
     fn system_prompt_always_explains_refusals() {

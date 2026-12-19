@@ -27,6 +27,7 @@ async fn replies_and_resumes() {
         cwd: Some(work.clone()),
         allow_edits: false,
         model: None,
+        effort: None,
         allowed_tools: Vec::new(),
         approved_removals: Vec::new(),
         allow_shell: false,

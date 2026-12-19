@@ -127,17 +127,53 @@ impl Workbench {
                     }),
             );
         }
-        let selected_is_cursor = self.accounts.iter().any(|r| {
-            Some(r.account.id) == self.selected && r.account.provider == store::Provider::Cursor
-        });
-        if selected_is_cursor {
+        let provider = self
+            .accounts
+            .iter()
+            .find(|r| Some(r.account.id) == self.selected && r.status == Status::Ready)
+            .map(|r| r.account.provider);
+        if let Some(p) = provider {
             picker = picker.child(chip(
-                "cursor-model",
-                format!("Model: {}", self.cursor_model_label()),
+                "model-chip",
+                format!("Model: {}", self.model_label(p)),
                 false,
                 &theme,
-                cx.listener(|this, _, window, cx| this.open_model_picker(window, cx)),
+                cx.listener(move |this, _, window, cx| this.open_model_picker(p, window, cx)),
             ));
+            let levels = super::models::efforts(p);
+            if !levels.is_empty() {
+                let current = self.model_prefs.get(p).effort.clone();
+                let me = cx.entity().downgrade();
+                picker = picker.child(
+                    Button::new("effort-picker")
+                        .small()
+                        .ghost()
+                        .label(format!(
+                            "Effort: {}",
+                            super::models::effort_label(current.as_deref())
+                        ))
+                        .dropdown_caret(true)
+                        .tooltip("How much the model thinks before answering")
+                        .dropdown_menu(move |mut menu, _w, _cx| {
+                            let options =
+                                std::iter::once(None).chain(levels.iter().map(|l| Some(*l)));
+                            for level in options {
+                                let me = me.clone();
+                                let pick = level.map(str::to_owned);
+                                menu = menu.item(
+                                    PopupMenuItem::new(super::models::effort_label(level))
+                                        .checked(current.as_deref() == level)
+                                        .on_click(move |_, _window, cx| {
+                                            let pick = pick.clone();
+                                            me.update(cx, |this, cx| this.pick_effort(p, pick, cx))
+                                                .ok();
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                );
+            }
         }
         if !any_ready {
             picker = picker.child(

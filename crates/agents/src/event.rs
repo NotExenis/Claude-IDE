@@ -128,8 +128,12 @@ pub struct RunRequest {
     pub cwd: Option<PathBuf>,
     /// Let the agent edit files in `cwd` without asking (`--permission-mode acceptEdits`).
     pub allow_edits: bool,
-    /// Provider-specific model id; `None` uses the CLI's default. Claude ignores it.
+    /// Provider-specific model id or alias; `None` uses the CLI's default. Ignored unless
+    /// `models::is_valid_id` accepts it.
     pub model: Option<String>,
+    /// Effort level (see `models::CLAUDE_EFFORTS` / `CODEX_EFFORTS`); `None` uses the CLI's
+    /// default. Cursor ignores it (its model ids carry the effort).
+    pub effort: Option<String>,
     /// Tool patterns the agent may use without asking (Claude `--allowedTools`). Rules that
     /// would allow removals are dropped.
     pub allowed_tools: Vec<String>,

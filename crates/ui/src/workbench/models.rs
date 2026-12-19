@@ -1,10 +1,112 @@
-//! Cursor model picker: a filterable list opened from the composer.
+//! Model and effort choice per provider, and the model picker opened from the composer.
 use super::*;
 use crate::bridge;
 use crate::widgets;
 use agents::cursor::{self, Model};
+use agents::models::{is_valid_id, CLAUDE_EFFORTS, CLAUDE_MODELS, CODEX_EFFORTS, CODEX_MODELS};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
+use store::Provider;
+
+/// The model and effort chosen for one provider (`None` = the CLI's default).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Choice {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+}
+
+/// The choices of every provider, saved as settings (`<provider>_model`, `<provider>_effort`).
+#[derive(Debug, Default)]
+pub(crate) struct Prefs {
+    claude: Choice,
+    cursor: Choice,
+    codex: Choice,
+}
+
+fn setting_key(p: Provider, what: &str) -> String {
+    let name = match p {
+        Provider::Claude => "claude",
+        Provider::Cursor => "cursor",
+        Provider::Codex => "codex",
+    };
+    format!("{name}_{what}")
+}
+
+/// Effort levels offered for a provider; empty when it has no effort setting.
+pub(crate) fn efforts(p: Provider) -> &'static [&'static str] {
+    match p {
+        Provider::Claude => CLAUDE_EFFORTS,
+        Provider::Codex => CODEX_EFFORTS,
+        Provider::Cursor => &[],
+    }
+}
+
+/// Suggested models of a provider whose CLI cannot list them.
+fn suggestions(p: Provider) -> &'static [(&'static str, &'static str)] {
+    match p {
+        Provider::Claude => CLAUDE_MODELS,
+        Provider::Codex => CODEX_MODELS,
+        Provider::Cursor => &[],
+    }
+}
+
+pub(crate) fn effort_label(effort: Option<&str>) -> String {
+    match effort {
+        None => "Default".into(),
+        Some("xhigh") => "Extra high".into(),
+        Some(e) => {
+            let mut c = e.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+impl Prefs {
+    pub(crate) fn load(db: &store::Db) -> Self {
+        let get = |p: Provider, what: &str| {
+            db.get_setting(&setting_key(p, what))
+                .ok()
+                .flatten()
+                .filter(|v| is_valid_id(v))
+        };
+        let choice = |p: Provider| Choice {
+            model: get(p, "model"),
+            effort: get(p, "effort").filter(|e| efforts(p).contains(&e.as_str())),
+        };
+        Self {
+            claude: choice(Provider::Claude),
+            cursor: choice(Provider::Cursor),
+            codex: choice(Provider::Codex),
+        }
+    }
+
+    pub(crate) fn get(&self, p: Provider) -> &Choice {
+        match p {
+            Provider::Claude => &self.claude,
+            Provider::Cursor => &self.cursor,
+            Provider::Codex => &self.codex,
+        }
+    }
+
+    fn get_mut(&mut self, p: Provider) -> &mut Choice {
+        match p {
+            Provider::Claude => &mut self.claude,
+            Provider::Cursor => &mut self.cursor,
+            Provider::Codex => &mut self.codex,
+        }
+    }
+}
+
+/// One row of the model picker.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Entry {
+    /// What choosing it stores (`None` = the CLI's default).
+    pub(crate) pick: Option<String>,
+    pub(crate) label: String,
+    pub(crate) detail: String,
+}
 
 /// Whether a model matches the typed filter (case-insensitive, on id and label).
 pub(crate) fn matches_filter(m: &Model, filter: &str) -> bool {
@@ -12,28 +114,79 @@ pub(crate) fn matches_filter(m: &Model, filter: &str) -> bool {
     f.is_empty() || m.id.to_lowercase().contains(&f) || m.label.to_lowercase().contains(&f)
 }
 
+/// The picker rows for `p`: its models matching `filter`, and the typed text itself as a
+/// custom model id when it is a valid one not already listed.
+pub(crate) fn entries(p: Provider, cursor_models: &[Model], filter: &str) -> Vec<Entry> {
+    let models: Vec<Model> = match p {
+        Provider::Cursor => cursor_models.to_vec(),
+        _ => std::iter::once(("", "Default"))
+            .chain(suggestions(p).iter().copied())
+            .map(|(id, label)| Model {
+                id: id.into(),
+                label: label.into(),
+            })
+            .collect(),
+    };
+    let mut out: Vec<Entry> = models
+        .iter()
+        .filter(|m| matches_filter(m, filter))
+        .map(|m| Entry {
+            // Cursor's "auto" and our "Default" both mean: no `--model`.
+            pick: (!m.id.is_empty() && m.id != "auto").then(|| m.id.clone()),
+            label: m.label.clone(),
+            detail: if m.id.is_empty() {
+                "CLI default".into()
+            } else {
+                m.id.clone()
+            },
+        })
+        .collect();
+    let typed = filter.trim();
+    if is_valid_id(typed) && !models.iter().any(|m| m.id == typed) {
+        out.push(Entry {
+            pick: Some(typed.to_string()),
+            label: format!("Use \u{201c}{typed}\u{201d}"),
+            detail: "other model id".into(),
+        });
+    }
+    out
+}
+
 impl Workbench {
-    /// Display name of the chosen Cursor model.
-    pub(crate) fn cursor_model_label(&self) -> String {
-        match &self.cursor_model {
-            None => "Auto".to_string(),
+    /// Display name of the model chosen for `p`.
+    pub(crate) fn model_label(&self, p: Provider) -> String {
+        match &self.model_prefs.get(p).model {
+            None if p == Provider::Cursor => "Auto".to_string(),
+            None => "Default".to_string(),
             Some(id) => self
                 .cursor_models
                 .iter()
+                .filter(|_| p == Provider::Cursor)
                 .find(|m| &m.id == id)
                 .map(|m| m.label.clone())
+                .or_else(|| {
+                    suggestions(p)
+                        .iter()
+                        .find(|(s, _)| s == id)
+                        .map(|(_, l)| l.to_string())
+                })
                 .unwrap_or_else(|| id.clone()),
         }
     }
 
-    pub(crate) fn open_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.model_picker = true;
+    pub(crate) fn open_model_picker(
+        &mut self,
+        p: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_picker = Some(p);
+        self.model_error.clear();
         self.model_filter.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
-        if self.cursor_models.is_empty() {
-            self.model_error.clear();
+        if p == Provider::Cursor && self.cursor_models.is_empty() {
             cx.spawn_in(window, async move |this, cx| {
                 let res =
                     bridge::run(async { cursor::list_models().await.map_err(|e| e.to_string()) })
@@ -55,18 +208,30 @@ impl Workbench {
     }
 
     pub(crate) fn close_model_picker(&mut self, cx: &mut Context<Self>) {
-        if self.model_picker {
-            self.model_picker = false;
+        if self.model_picker.take().is_some() {
             cx.notify();
         }
     }
 
-    fn pick_model(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+    fn pick_model(&mut self, p: Provider, id: Option<String>, cx: &mut Context<Self>) {
         let _ = self
             .db
-            .set_setting("cursor_model", id.as_deref().unwrap_or(""));
-        self.cursor_model = id;
-        self.model_picker = false;
+            .set_setting(&setting_key(p, "model"), id.as_deref().unwrap_or(""));
+        self.model_prefs.get_mut(p).model = id;
+        self.model_picker = None;
+        cx.notify();
+    }
+
+    pub(crate) fn pick_effort(
+        &mut self,
+        p: Provider,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .db
+            .set_setting(&setting_key(p, "effort"), effort.as_deref().unwrap_or(""));
+        self.model_prefs.get_mut(p).effort = effort;
         cx.notify();
     }
 
@@ -75,9 +240,7 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.model_picker {
-            return None;
-        }
+        let p = self.model_picker?;
         let theme = cx.theme().clone();
         let filter = self.model_filter.read(cx).value().to_string();
         let mut list = div()
@@ -87,7 +250,7 @@ impl Workbench {
             .max_h(px(340.))
             .overflow_y_scroll()
             .p_1();
-        if self.cursor_models.is_empty() && self.model_error.is_empty() {
+        if p == Provider::Cursor && self.cursor_models.is_empty() && self.model_error.is_empty() {
             list = list.child(
                 div()
                     .p_3()
@@ -99,17 +262,13 @@ impl Workbench {
         if !self.model_error.is_empty() {
             list = list.child(widgets::banner(self.model_error.clone(), theme.danger));
         }
-        for (i, m) in self
-            .cursor_models
-            .iter()
+        let current = self.model_prefs.get(p).model.clone();
+        for (i, e) in entries(p, &self.cursor_models, &filter)
+            .into_iter()
             .enumerate()
-            .filter(|(_, m)| matches_filter(m, &filter))
         {
-            let chosen = match &self.cursor_model {
-                Some(id) => *id == m.id,
-                None => m.id == "auto",
-            };
-            let id = m.id.clone();
+            let chosen = e.pick == current;
+            let pick = e.pick.clone();
             list = list.child(
                 div()
                     .id(("model", i))
@@ -124,16 +283,15 @@ impl Workbench {
                     .child(div().w(px(16.)).children(
                         chosen.then(|| gpui_kit::component::Icon::new(IconName::Check).small()),
                     ))
-                    .child(div().flex_1().truncate().text_sm().child(m.label.clone()))
+                    .child(div().flex_1().truncate().text_sm().child(e.label))
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(m.id.clone()),
+                            .child(e.detail),
                     )
                     .on_click(cx.listener(move |this, _, _w, cx| {
-                        let pick = (id != "auto").then(|| id.clone());
-                        this.pick_model(pick, cx);
+                        this.pick_model(p, pick.clone(), cx);
                     })),
             );
         }
@@ -188,5 +346,41 @@ mod tests {
         assert!(matches_filter(&m, " GPT"));
         assert!(matches_filter(&m, "5.2"));
         assert!(!matches_filter(&m, "claude"));
+    }
+
+    #[core::prelude::v1::test]
+    fn claude_entries_start_with_default_and_offer_custom_ids() {
+        let all = entries(Provider::Claude, &[], "");
+        assert_eq!(all[0].pick, None);
+        assert_eq!(all[0].label, "Default");
+        assert!(all.iter().any(|e| e.pick.as_deref() == Some("opus")));
+
+        let typed = entries(Provider::Claude, &[], "claude-opus-5-5");
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0].pick.as_deref(), Some("claude-opus-5-5"));
+
+        // A listed id is not offered twice, and invalid text is not offered at all.
+        let opus = entries(Provider::Claude, &[], "opus");
+        assert_eq!(opus.iter().filter(|e| e.pick.is_some()).count(), 1);
+        assert!(entries(Provider::Claude, &[], "--help").is_empty());
+    }
+
+    #[core::prelude::v1::test]
+    fn cursor_auto_means_no_model() {
+        let list = [Model {
+            id: "auto".into(),
+            label: "Auto".into(),
+        }];
+        let e = entries(Provider::Cursor, &list, "");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].pick, None);
+    }
+
+    #[core::prelude::v1::test]
+    fn effort_labels() {
+        assert_eq!(effort_label(None), "Default");
+        assert_eq!(effort_label(Some("xhigh")), "Extra high");
+        assert_eq!(effort_label(Some("max")), "Max");
+        assert!(efforts(Provider::Cursor).is_empty());
     }
 }

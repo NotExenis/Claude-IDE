@@ -6,6 +6,7 @@ pub mod cursor;
 mod event;
 mod exe;
 pub mod mcp;
+pub mod models;
 mod permissions;
 mod process;
 pub mod transcript;

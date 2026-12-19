@@ -129,8 +129,13 @@ fn exec_args(req: &RunRequest) -> Vec<String> {
     if let Some(cwd) = &req.cwd {
         a.extend(["--cd".into(), cwd.to_string_lossy().into_owned()]);
     }
-    if let Some(model) = &req.model {
-        a.extend(["--model".into(), model.clone()]);
+    let valid = |v: &Option<String>| v.clone().filter(|v| crate::models::is_valid_id(v));
+    if let Some(model) = valid(&req.model) {
+        a.extend(["--model".into(), model]);
+    }
+    if let Some(effort) = valid(&req.effort) {
+        // A TOML value; valid ids never contain a quote.
+        a.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
     }
     if let Some(id) = &req.resume {
         a.extend(["resume".into(), id.clone()]);
@@ -366,6 +371,7 @@ mod tests {
             cwd: Some("/work".into()),
             allow_edits,
             model: None,
+            effort: None,
             allowed_tools: Vec::new(),
             approved_removals: Vec::new(),
             allow_shell: false,
@@ -484,6 +490,24 @@ mod tests {
         let a = exec_args(&request(Some("abc"), true));
         assert!(a.windows(2).any(|w| w == ["--sandbox", "workspace-write"]));
         assert_eq!(&a[a.len() - 3..], ["resume", "abc", "-"]);
+    }
+
+    #[test]
+    fn passes_model_and_effort_before_resume() {
+        let mut req = request(Some("abc"), false);
+        req.model = Some("gpt-5.5".into());
+        req.effort = Some("high".into());
+        let a = exec_args(&req);
+        assert!(a.windows(2).any(|w| w == ["--model", "gpt-5.5"]));
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=\"high\""]));
+        assert_eq!(&a[a.len() - 3..], ["resume", "abc", "-"]);
+
+        req.model = Some("--dangerous".into());
+        req.effort = Some("high\" x=\"y".into());
+        let a = exec_args(&req);
+        assert!(!a.iter().any(|x| x == "--model" || x == "-c"));
     }
 
     #[test]

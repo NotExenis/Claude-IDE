@@ -453,10 +453,11 @@ pub struct Workbench {
     pub(crate) ssh_status: std::collections::HashMap<String, hosts::HostStatus>,
     pub(crate) host_input: Entity<InputState>,
     pub(crate) hosts_notice: String,
-    // cursor model picker
-    pub(crate) cursor_model: Option<String>,
+    // model and effort choice, per provider
+    pub(crate) model_prefs: models::Prefs,
     pub(crate) cursor_models: Vec<agents::cursor::Model>,
-    pub(crate) model_picker: bool,
+    /// The provider whose model picker is open.
+    pub(crate) model_picker: Option<store::Provider>,
     pub(crate) model_error: String,
     pub(crate) model_filter: Entity<InputState>,
     pub(crate) palette: Option<Entity<gpui_kit::component::command::CommandState>>,
@@ -554,11 +555,7 @@ impl Workbench {
 
         let name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Account name (e.g. Work)"));
-        let cursor_model = db
-            .get_setting("cursor_model")
-            .ok()
-            .flatten()
-            .filter(|m| !m.is_empty());
+        let model_prefs = models::Prefs::load(&db);
         let ssh_manual_hosts = db.list_ssh_hosts().unwrap_or_default();
         let term_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search the terminal output…"));
@@ -912,9 +909,9 @@ impl Workbench {
             ssh_status: Default::default(),
             host_input,
             hosts_notice: String::new(),
-            cursor_model,
+            model_prefs,
             cursor_models: Vec::new(),
-            model_picker: false,
+            model_picker: None,
             model_error: String::new(),
             model_filter,
             palette: None,

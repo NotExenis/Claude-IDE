@@ -366,9 +366,8 @@ impl Workbench {
             mcp_config: (provider == Provider::Claude)
                 .then(|| self.mcp.claude_config())
                 .flatten(),
-            model: (account.provider == Provider::Cursor)
-                .then(|| self.cursor_model.clone())
-                .flatten(),
+            model: self.model_prefs.get(provider).model.clone(),
+            effort: self.model_prefs.get(provider).effort.clone(),
         };
         self.changes.clear();
         self.changes_chat = Some(chat_id);
